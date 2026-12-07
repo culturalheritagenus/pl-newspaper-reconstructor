@@ -271,23 +271,59 @@ class TestReconstructArticles:
             all_ids.update(item["fragment_ids"])
         assert all_ids == {"r_text1", "r_text2"}
 
-    def test_single_fragment_items(self):
+    @pytest.mark.parametrize(
+        ("item_class", "expected_ids"),
+        [
+            ("advertisement", [["r_2"], ["r_1"]]),
+            ("article", [["r_2", "r_1"]]),
+            ("obituary", [["r_2", "r_1"]]),
+            ("miscellaneous", [["r_2", "r_1"]]),
+            (None, [["r_2", "r_1"]]),
+        ],
+    )
+    def test_splits_only_multiregion_advertisements(self, item_class, expected_ids):
         client = MagicMock()
-        client.complete.return_value = json.dumps(
-            [
-                {"fragment_ids": ["r_1", "r_2"], "title": "Multi", "class": "article"},
-                {"fragment_ids": ["r_3"], "title": "Single", "class": "advertisement"},
-            ]
-        )
+        grouped = {
+            "fragment_ids": ["r_2", "unknown", "r_1"],
+            "title": "Grouped",
+            "title_ms": "Keterangan",
+            "title_en": "Description",
+            "class": item_class,
+        }
+        single = {
+            "fragment_ids": ["r_3"],
+            "title": "Single",
+            "class": "advertisement",
+        }
+        client.complete.return_value = json.dumps([grouped, single])
         fragments = [
             {"id": "r_1", "text": "a"},
             {"id": "r_2", "text": "b"},
             {"id": "r_3", "text": "c"},
+            {"id": "r_4", "text": "Unassigned"},
         ]
+        metadata = {}
         result = reconstruct_articles(
-            fragments, client, TEST_SYSTEM_PROMPT, TEST_USER_PROMPT_TEMPLATE
+            fragments,
+            client,
+            TEST_SYSTEM_PROMPT,
+            TEST_USER_PROMPT_TEMPLATE,
+            metadata=metadata,
         )
-        assert any(len(i["fragment_ids"]) == 1 for i in result)
+        assert result == [
+            *(dict(grouped, fragment_ids=ids) for ids in expected_ids),
+            single,
+            {"fragment_ids": ["r_4"], "title": None, "class": "miscellaneous"},
+        ]
+        expected_metadata = {
+            "reason": "unassigned_fragments",
+            "attempts": 1,
+            "fragment_ids": ["r_4"],
+            "fragment_count": 1,
+        }
+        if item_class == "advertisement":
+            expected_metadata["advertisement_splits"] = [["r_2", "r_1"]]
+        assert metadata == expected_metadata
 
     def test_retries_on_first_failure(self):
         client = MagicMock()

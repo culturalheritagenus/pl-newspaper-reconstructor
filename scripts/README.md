@@ -32,8 +32,10 @@ root). Scripts run with `uv run python scripts/<name>.py …`; shell scripts wit
   generation timestamp, script SHA-256, validated/failed page counts, reconstructed
   region totals, and findings by code (count and mean per validated page).
   `empty-reconstruction` flags pages with no regions; `few-reconstructed-regions`
-  flags pages with 1–4 unique IDs; `unknown-region-id` counts distinct IDs absent
-  from that page's input. Findings are warnings to review, not proof of errors.
+  flags pages with 1–4 unique IDs; `only-miscellaneous-articles` flags nonempty
+  pages containing only `miscellaneous` articles; `unknown-region-id` counts
+  distinct IDs absent from that page's input. Findings are warnings to review,
+  not proof of errors.
   Every validated page is listed, highest finding counts first; load/validation
   failures are listed separately. Matches JSON files by filename and skips `_`
   metadata. Inputs can be fragment lists, `{id: text}` mappings, or module OCR;

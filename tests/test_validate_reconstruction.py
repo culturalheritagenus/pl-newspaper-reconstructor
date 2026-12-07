@@ -49,6 +49,61 @@ def test_counts_unique_regions(
     assert f"Regions: {count} reconstructed" in report
 
 
+@pytest.mark.parametrize("module_output", [False, True])
+@pytest.mark.parametrize(
+    ("classes", "regions_per_article", "findings", "status"),
+    [
+        (["miscellaneous"], 5, 1, "**only-miscellaneous-articles**"),
+        (["miscellaneous", "miscellaneous"], 3, 1, "**only-miscellaneous-articles**"),
+        (
+            ["miscellaneous"],
+            1,
+            2,
+            "**few-reconstructed-regions, only-miscellaneous-articles**",
+        ),
+        (["miscellaneous", "article"], 3, 0, "OK"),
+        (["article", "miscellaneous"], 3, 0, "OK"),
+        (["miscellaneous", None], 3, 0, "OK"),
+        ([], 0, 1, "**empty-reconstruction**"),
+        (["miscellaneous"], 0, 1, "**empty-reconstruction**"),
+    ],
+)
+def test_miscellaneous_only_pages(
+    tmp_path, module_output, classes, regions_per_article, findings, status
+):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    groups = [
+        [f"r{article}_{region}" for region in range(regions_per_article)]
+        for article in range(len(classes))
+    ]
+    ids = [region_id for group in groups for region_id in group]
+    _write_json(inputs / "page.json", dict.fromkeys(ids, "text"))
+    region_key, class_key = (
+        ("region_ids", "item_class") if module_output else ("fragment_ids", "class")
+    )
+    items = [
+        {region_key: group, class_key: item_class}
+        for group, item_class in zip(groups, classes, strict=True)
+    ]
+    output = (
+        {"articles": {str(index): item for index, item in enumerate(items)}}
+        if module_output
+        else items
+    )
+    _write_json(reconstructions / "page.json", output)
+
+    report = build_report(reconstructions, inputs)
+
+    assert f"| page | {len(ids)} | {findings} | {status} | — |" in report
+    miscellaneous_count = int("only-miscellaneous-articles" in status)
+    assert (
+        f"| only-miscellaneous-articles | {miscellaneous_count} | {miscellaneous_count:.2f} |"
+        in report
+    )
+    assert f"Findings: {findings}" in report
+
+
 def test_unknown_ids_are_checked_against_matching_page(tmp_path):
     inputs = tmp_path / "inputs"
     reconstructions = tmp_path / "reconstructions"
@@ -117,7 +172,8 @@ def test_cli_accepts_existing_input_formats(tmp_path, monkeypatch, capsys, data)
     reconstructions = tmp_path / "reconstructions"
     _write_json(inputs / "page.json", data)
     _write_json(
-        reconstructions / "page.json", {"articles": {"one": {"region_ids": ["a"]}}}
+        reconstructions / "page.json",
+        {"articles": {"one": {"region_ids": ["a"], "item_class": "miscellaneous"}}},
     )
     monkeypatch.setattr(
         "sys.argv",
@@ -133,7 +189,7 @@ def test_cli_accepts_existing_input_formats(tmp_path, monkeypatch, capsys, data)
     main()
 
     assert (
-        "| page | 1 | 1 | **few-reconstructed-regions** | — |"
+        "| page | 1 | 2 | **few-reconstructed-regions, only-miscellaneous-articles** | — |"
         in capsys.readouterr().out
     )
 

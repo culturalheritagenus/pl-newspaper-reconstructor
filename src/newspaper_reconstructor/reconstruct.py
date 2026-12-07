@@ -132,7 +132,7 @@ def reconstruct_articles(
     """Reconstruct articles, preserving omitted fragments as miscellaneous.
 
     Exhausted LLM failures preserve every input fragment as a singleton.
-    Metadata, when provided, receives the fallback reason, attempts, and IDs.
+    Metadata receives fallback details and the original split advertisement groups.
     """
     if not fragments:
         return []
@@ -172,7 +172,7 @@ def reconstruct_articles(
 
         parsed = _parse_json_response(raw)
         if parsed is not None:
-            items = _validate_items(parsed, fragments)
+            items = _validate_items(parsed, fragments, metadata=metadata)
             if items:
                 return _complete_fragment_coverage(
                     items,
@@ -317,8 +317,10 @@ def _parse_json_response(raw: str) -> list[dict] | None:
     return None
 
 
-def _validate_items(items: list[dict], fragments: list[dict]) -> list[dict]:
-    """Filter LLM output to valid items whose fragment_ids exist in the input.
+def _validate_items(
+    items: list[dict], fragments: list[dict], *, metadata: dict | None = None
+) -> list[dict]:
+    """Filter LLM items and split multi-region advertisements.
 
     Drops items that:
     - Are not dicts or lack a 'fragment_ids' key
@@ -337,7 +339,12 @@ def _validate_items(items: list[dict], fragments: list[dict]) -> list[dict]:
         if not fids:
             continue
         item["fragment_ids"] = fids
-        result.append(item)
+        if item.get("class") == "advertisement" and len(fids) > 1:
+            result.extend({**item, "fragment_ids": [fid]} for fid in fids)
+            if metadata is not None:
+                metadata.setdefault("advertisement_splits", []).append(fids)
+        else:
+            result.append(item)
     return result
 
 

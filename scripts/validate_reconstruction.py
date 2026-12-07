@@ -1,4 +1,4 @@
-"""Report empty pages, low region counts, and reconstructed IDs absent from input."""
+"""Report empty, small, or miscellaneous-only pages and unknown region IDs."""
 
 import argparse
 import json
@@ -44,6 +44,16 @@ def _reconstructed_ids(data: list[dict] | dict) -> set[str]:
     return ids
 
 
+def _only_miscellaneous_articles(data: list[dict] | dict) -> bool:
+    if isinstance(data, dict):
+        articles = data["articles"].values()
+        class_key = "item_class"
+    else:
+        articles = data
+        class_key = "class"
+    return all(article.get(class_key) == "miscellaneous" for article in articles)
+
+
 def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
     paths = sorted(
         path
@@ -57,6 +67,7 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
         {
             "empty-reconstruction": 0,
             "few-reconstructed-regions": 0,
+            "only-miscellaneous-articles": 0,
             "unknown-region-id": 0,
         }
     )
@@ -66,9 +77,8 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
     failures = []
     for path in paths:
         try:
-            reconstructed = _reconstructed_ids(
-                json.loads(path.read_text(encoding="utf-8"))
-            )
+            reconstruction = json.loads(path.read_text(encoding="utf-8"))
+            reconstructed = _reconstructed_ids(reconstruction)
             original = _input_ids(
                 json.loads((input_dir / path.name).read_text(encoding="utf-8"))
             )
@@ -81,6 +91,8 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
             page_findings["empty-reconstruction"] = 1
         elif len(reconstructed) < 5:
             page_findings["few-reconstructed-regions"] = 1
+        if reconstructed and _only_miscellaneous_articles(reconstruction):
+            page_findings["only-miscellaneous-articles"] = 1
         if unknown:
             page_findings["unknown-region-id"] = len(unknown)
         findings_by_code.update(page_findings)

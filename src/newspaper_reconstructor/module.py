@@ -149,7 +149,7 @@ class ArticleReconstructionModule(
             max_retries=self.config.max_retries,
             metadata=metadata,
         )
-        if metadata:
+        if "reason" in metadata:
             print(
                 f"Page {data.page.id}: preserved {metadata['fragment_count']} fragments "
                 f"as miscellaneous ({metadata['reason']}, "
