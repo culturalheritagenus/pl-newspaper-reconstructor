@@ -157,6 +157,8 @@ def test_report_checks_every_reconstructed_page_and_skips_metadata(tmp_path):
     assert report.index("| c |") < report.index("| b |")
     assert report.index("| b |") < report.index("| d |") < report.index("| a |")
     assert "input_only" not in report
+    assert "## Processing diagnostics" in report
+    assert "Metadata warning: unable to read `_metadata.json`" in report
 
 
 @pytest.mark.parametrize(
@@ -273,3 +275,223 @@ def test_invalid_region_data_is_not_treated_as_an_empty_page(
     assert "Pages: 0 validated, 1 failed to load/validate" in report
     assert "Findings: 0" in report
     assert "| empty-reconstruction | 0 | 0.00 |" in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+def test_processing_diagnostics_are_informational(tmp_path, module_output):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", dict.fromkeys("abcdefgh", "text"))
+    items = [
+        {"fragment_ids": ["a", "b"], "class": "article"},
+        *(
+            {"fragment_ids": [region_id], "class": "advertisement"}
+            for region_id in "dchgf"
+        ),
+        {"fragment_ids": ["e"], "class": "miscellaneous"},
+    ]
+    output = (
+        {
+            "articles": {
+                str(index): {
+                    "region_ids": item["fragment_ids"],
+                    "item_class": item["class"],
+                }
+                for index, item in enumerate(items)
+            }
+        }
+        if module_output
+        else items
+    )
+    _write_json(reconstructions / "page.json", output)
+    _write_json(
+        reconstructions / "_metadata.json",
+        {
+            "fallback_pages": {
+                "page.json": {
+                    "reason": "unassigned_fragments",
+                    "attempts": 2,
+                    "fragment_count": 1,
+                    "fragment_ids": ["e"],
+                },
+                "absent.json": {
+                    "reason": "orphan",
+                    "attempts": 3,
+                    "fragment_count": 2,
+                    "fragment_ids": ["orphan_a", "orphan_b"],
+                },
+            },
+            "advertisement_splits": {
+                "page.json": [["d", "c"], ["h", "g"]],
+                "absent.json": [["orphan_a", "orphan_b"]],
+            },
+            "unrelated": "not-surfaced",
+        },
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Pages: 1 validated, 0 failed to load/validate" in report
+    assert "Pages with findings: 0" in report
+    assert "Findings: 0" in report
+    assert "| page | 8 | 0 | OK | — |" in report
+    assert "## Processing diagnostics" in report
+    assert "### Fallback pages" in report
+    assert "| page.json | unassigned_fragments | 2 | 1 | e |" in report
+    assert "### Advertisement splits" in report
+    assert "| page.json | 1 | 2 | d, c |" in report
+    assert "| page.json | 2 | 2 | h, g |" in report
+    assert "Metadata warning:" not in report
+    assert "absent.json" not in report
+    assert "orphan" not in report
+    assert "not-surfaced" not in report
+
+
+@pytest.mark.parametrize(
+    ("metadata_json", "expected_message"),
+    [
+        (None, "Metadata unavailable: `_metadata.json` was not found."),
+        ("{}", "Unavailable: `fallback_pages` was not recorded."),
+        (
+            '{"fallback_pages": {}, "advertisement_splits": {}}',
+            "None recorded for these pages.",
+        ),
+        ("[]", "Metadata warning: `_metadata.json` must contain an object."),
+        ("null", "Metadata warning: `_metadata.json` must contain an object."),
+    ],
+)
+def test_processing_metadata_availability(tmp_path, metadata_json, expected_message):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", dict.fromkeys("abcde", "text"))
+    _write_json(
+        reconstructions / "page.json",
+        [{"fragment_ids": list("abcde"), "class": "article"}],
+    )
+    if metadata_json is not None:
+        (reconstructions / "_metadata.json").write_text(metadata_json, encoding="utf-8")
+
+    report = build_report(reconstructions, inputs)
+
+    assert expected_message in report
+    assert ("Metadata warning:" in report) == ("Metadata warning:" in expected_message)
+    assert "Pages: 1 validated, 0 failed to load/validate" in report
+    assert "Findings: 0" in report
+    assert "| page | 5 | 0 | OK | — |" in report
+
+
+@pytest.mark.parametrize(
+    ("key", "invalid_value", "expected_row"),
+    [
+        ("fallback_pages", [], "| page.json | 1 | 2 | b, a |"),
+        ("fallback_pages", {"page.json": None}, "| page.json | 1 | 2 | b, a |"),
+        ("fallback_pages", {"page.json": {}}, "| page.json | 1 | 2 | b, a |"),
+        (
+            "fallback_pages",
+            {
+                "page.json": {
+                    "reason": "api_error",
+                    "attempts": True,
+                    "fragment_count": 1,
+                    "fragment_ids": ["e"],
+                }
+            },
+            "| page.json | 1 | 2 | b, a |",
+        ),
+        (
+            "fallback_pages",
+            {
+                "page.json": {
+                    "reason": "api_error",
+                    "attempts": 3,
+                    "fragment_count": 1,
+                    "fragment_ids": [7],
+                }
+            },
+            "| page.json | 1 | 2 | b, a |",
+        ),
+        ("advertisement_splits", [], "| page.json | api_error | 3 | 1 | e |"),
+        (
+            "advertisement_splits",
+            {"page.json": "invalid"},
+            "| page.json | api_error | 3 | 1 | e |",
+        ),
+        (
+            "advertisement_splits",
+            {"page.json": [["a"], "invalid", ["b", None], ["d", "c"]]},
+            "| page.json | 4 | 2 | d, c |",
+        ),
+    ],
+)
+def test_invalid_metadata_preserves_page_validation_and_valid_diagnostics(
+    tmp_path, key, invalid_value, expected_row
+):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", dict.fromkeys("abcde", "text"))
+    _write_json(
+        reconstructions / "page.json",
+        [{"fragment_ids": list("abcde"), "class": "article"}],
+    )
+    metadata = {
+        "fallback_pages": {
+            "page.json": {
+                "reason": "api_error",
+                "attempts": 3,
+                "fragment_count": 1,
+                "fragment_ids": ["e"],
+            }
+        },
+        "advertisement_splits": {"page.json": [["b", "a"]]},
+    }
+    metadata[key] = invalid_value
+    _write_json(reconstructions / "_metadata.json", metadata)
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Metadata warning:" in report
+    assert expected_row in report
+    assert "Pages: 1 validated, 0 failed to load/validate" in report
+    assert "Findings: 0" in report
+    assert "| page | 5 | 0 | OK | — |" in report
+
+
+def test_processing_diagnostic_cells_are_escaped(tmp_path):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(
+        inputs / "page.json", dict.fromkeys(["r|one", "b", "c", "d", "e"], "text")
+    )
+    _write_json(
+        reconstructions / "page.json",
+        [
+            {"fragment_ids": ["b", "c"], "class": "article"},
+            {"fragment_ids": ["e"], "class": "advertisement"},
+            {"fragment_ids": ["d"], "class": "advertisement"},
+            {"fragment_ids": ["r|one"], "class": "miscellaneous"},
+        ],
+    )
+    _write_json(
+        reconstructions / "_metadata.json",
+        {
+            "fallback_pages": {
+                "page.json": {
+                    "reason": "upstream | unavailable\n<retry>",
+                    "attempts": 3,
+                    "fragment_count": 1,
+                    "fragment_ids": ["r|one"],
+                }
+            },
+            "advertisement_splits": {"page.json": [["e", "d"]]},
+        },
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    assert (
+        r"| page.json | upstream \| unavailable &lt;retry&gt; | 3 | 1 | r\|one |"
+        in report
+    )
+    assert "<retry>" not in report
+    assert "Metadata warning:" not in report
+    assert "Findings: 0" in report

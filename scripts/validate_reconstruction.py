@@ -1,10 +1,11 @@
-"""Report empty, small, or miscellaneous-only pages and unknown region IDs."""
+"""Report reconstruction findings and recorded fallback and advertisement diagnostics."""
 
 import argparse
 import json
 from collections import Counter
 from datetime import datetime
 from hashlib import sha256
+from html import escape
 from pathlib import Path
 
 
@@ -52,6 +53,137 @@ def _only_miscellaneous_articles(data: list[dict] | dict) -> bool:
         articles = data
         class_key = "class"
     return all(article.get(class_key) == "miscellaneous" for article in articles)
+
+
+def _diagnostic_text(value: object) -> str:
+    return (
+        escape(str(value), quote=False)
+        .replace("\\", "\\\\")
+        .replace("|", r"\|")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _processing_diagnostics(directory: Path, paths: list[Path]) -> list[str]:
+    lines = [
+        "",
+        "## Processing diagnostics",
+        "",
+        (
+            "Informational records from `_metadata.json`. Fallback handling and ad "
+            "splitting are intentional and do not contribute to validation findings."
+        ),
+    ]
+    try:
+        metadata = json.loads(
+            (directory / "_metadata.json").read_text(encoding="utf-8")
+        )
+    except FileNotFoundError:
+        lines.extend(["", "Metadata unavailable: `_metadata.json` was not found."])
+        return lines
+    except (OSError, ValueError) as error:
+        lines.extend(
+            [
+                "",
+                (
+                    "Metadata warning: unable to read `_metadata.json`: "
+                    f"{_diagnostic_text(error)}"
+                ),
+            ]
+        )
+        return lines
+    if not isinstance(metadata, dict):
+        lines.extend(["", "Metadata warning: `_metadata.json` must contain an object."])
+        return lines
+
+    filenames = {path.name for path in paths}
+    for key, title, header, separator in (
+        (
+            "fallback_pages",
+            "Fallback pages",
+            "| Page | Reason | Attempts | Fragments | Fragment IDs |",
+            "| --- | --- | ---: | ---: | --- |",
+        ),
+        (
+            "advertisement_splits",
+            "Advertisement splits",
+            "| Page | Original group | Resulting ads | Region IDs |",
+            "| --- | ---: | ---: | --- |",
+        ),
+    ):
+        lines.extend(["", f"### {title}", ""])
+        if key not in metadata:
+            lines.append(f"Unavailable: `{key}` was not recorded.")
+            continue
+        records = metadata[key]
+        if not isinstance(records, dict):
+            lines.append(
+                f"Metadata warning: `{key}` must be an object keyed by page filename."
+            )
+            continue
+        rows = []
+        warnings = []
+        for filename in sorted(name for name in records if name in filenames):
+            record = records[filename]
+            if key == "fallback_pages":
+                if (
+                    not isinstance(record, dict)
+                    or not isinstance(record.get("reason"), str)
+                    or type(record.get("attempts")) is not int
+                    or record["attempts"] < 0
+                    or type(record.get("fragment_count")) is not int
+                    or record["fragment_count"] < 0
+                    or not isinstance(record.get("fragment_ids"), list)
+                    or any(
+                        not isinstance(region_id, str)
+                        for region_id in record["fragment_ids"]
+                    )
+                ):
+                    warnings.append(
+                        f"Metadata warning: invalid `{key}` record for "
+                        f"{_diagnostic_text(filename)}."
+                    )
+                    continue
+                rows.append(
+                    f"| {_diagnostic_text(filename)} | "
+                    f"{_diagnostic_text(record['reason'])} | {record['attempts']} | "
+                    f"{record['fragment_count']} | "
+                    f"{_diagnostic_text(', '.join(record['fragment_ids']) or '—')} |"
+                )
+            else:
+                if not isinstance(record, list):
+                    warnings.append(
+                        f"Metadata warning: invalid `{key}` record for "
+                        f"{_diagnostic_text(filename)}."
+                    )
+                    continue
+                for index, group in enumerate(record, start=1):
+                    if (
+                        not isinstance(group, list)
+                        or len(group) < 2
+                        or any(not isinstance(region_id, str) for region_id in group)
+                    ):
+                        warnings.append(
+                            f"Metadata warning: invalid `{key}` group {index} for "
+                            f"{_diagnostic_text(filename)}."
+                        )
+                        continue
+                    rows.append(
+                        f"| {_diagnostic_text(filename)} | {index} | {len(group)} | "
+                        f"{_diagnostic_text(', '.join(group))} |"
+                    )
+        if rows:
+            lines.extend([header, separator])
+            lines.extend(rows)
+        elif warnings:
+            lines.append("No usable records for these pages.")
+        else:
+            lines.append("None recorded for these pages.")
+        if warnings:
+            lines.append("")
+            lines.extend(warnings)
+    return lines
 
 
 def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
@@ -162,6 +294,7 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
         )
         for page, error in failures:
             lines.append(f"| {page} | {error} |")
+    lines.extend(_processing_diagnostics(reconstructions_dir, paths))
     return "\n".join(lines)
 
 

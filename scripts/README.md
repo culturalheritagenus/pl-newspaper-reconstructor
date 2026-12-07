@@ -37,8 +37,14 @@ root). Scripts run with `uv run python scripts/<name>.py …`; shell scripts wit
   distinct IDs absent from that page's input. Findings are warnings to review,
   not proof of errors.
   Every validated page is listed, highest finding counts first; load/validation
-  failures are listed separately. Matches JSON files by filename and skips `_`
-  metadata. Inputs can be fragment lists, `{id: text}` mappings, or module OCR;
+  failures are listed separately. Matches page JSON files by filename; `_` files
+  are not validated as pages. A separate informational processing section reads
+  `fallback_pages` and `advertisement_splits` from `_metadata.json`, showing
+  reasons, attempt counts, fragment IDs/counts, and original ad groups/resulting
+  ad counts. Only records matching reconstructed filenames are shown. Missing
+  metadata is marked unavailable; malformed metadata produces diagnostic
+  warnings without affecting page validation or finding totals.
+  Inputs can be fragment lists, `{id: text}` mappings, or module OCR;
   outputs can be cluster item lists or module reconstruction JSON. No ground
   truth required.
   `uv run python scripts/validate_reconstruction.py --reconstructions-dir <reconstructions> --input-dir <inputs> > report.md`
