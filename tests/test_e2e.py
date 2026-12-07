@@ -377,6 +377,190 @@ class TestE2ECluster:
         raw_file = out_dir / "page1.raw.json"
         assert raw_file.read_text(encoding="utf-8") == raw
         assert "finish_reason=length" in result.output
+        assert json.loads((out_dir / "page1.json").read_text()) == [
+            {"fragment_ids": ["r_1"], "title": None, "class": "miscellaneous"}
+        ]
+        assert json.loads((out_dir / "_metadata.json").read_text())[
+            "fallback_pages"
+        ] == {
+            "page1.json": {
+                "reason": "invalid_response",
+                "attempts": 3,
+                "fragment_ids": ["r_1"],
+                "fragment_count": 1,
+            }
+        }
+
+    @pytest.mark.parametrize("module_format", [False, True])
+    def test_unassigned_fragments_preserved_in_both_formats(
+        self, tmp_path, module_format
+    ):
+        input_dir = tmp_path / "fragments"
+        input_dir.mkdir()
+        (input_dir / "page1.json").write_text(
+            json.dumps(
+                [
+                    {"id": "r_1", "text": "Unassigned"},
+                    {"id": "r_2", "text": "News"},
+                    {"id": "r_3", "text": "Continuation"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        output_dir = tmp_path / "out"
+        client = MagicMock()
+        article = {
+            "fragment_ids": ["r_2", "r_3"],
+            "title": "Kept",
+            "class": "article",
+        }
+        client.complete.return_value = json.dumps([article])
+        args = [
+            "cluster",
+            "-i",
+            str(input_dir),
+            "-o",
+            str(output_dir),
+            "--model",
+            "test-model",
+            "-p",
+            _make_prompt_file(tmp_path),
+        ]
+        if module_format:
+            args.append("--module-format")
+        with patch("newspaper_reconstructor.cli.make_client", return_value=client):
+            result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        output = json.loads((output_dir / "page1.json").read_text())
+        if module_format:
+            assert output["articles"]["article_1"]["region_ids"] == ["r_2", "r_3"]
+            assert output["articles"]["article_1"]["title"] == "Kept"
+            assert output["articles"]["article_1"]["item_class"] == "article"
+            assert output["articles"]["article_2"] == {
+                "region_ids": ["r_1"],
+                "title": None,
+                "title_ms": None,
+                "title_en": None,
+                "item_class": "miscellaneous",
+            }
+        else:
+            assert output == [
+                article,
+                {"fragment_ids": ["r_1"], "title": None, "class": "miscellaneous"},
+            ]
+        metadata = json.loads((output_dir / "_metadata.json").read_text())
+        assert metadata["fallback_pages"] == {
+            "page1.json": {
+                "reason": "unassigned_fragments",
+                "attempts": 1,
+                "fragment_ids": ["r_1"],
+                "fragment_count": 1,
+            }
+        }
+        assert "1 pages with miscellaneous fallbacks" in result.output
+
+    def test_parallel_failure_metadata_survives_resume_and_clears_on_recovery(
+        self, tmp_path
+    ):
+        from openai import APIError
+
+        input_dir = tmp_path / "fragments"
+        input_dir.mkdir()
+        for name, ids in (
+            ("failed", ["r_fail", "r_missing"]),
+            ("ok", ["r_ok"]),
+        ):
+            (input_dir / f"{name}.json").write_text(
+                json.dumps([{"id": fid, "text": fid} for fid in ids]),
+                encoding="utf-8",
+            )
+        output_dir = tmp_path / "out"
+        client = MagicMock()
+        good_article = {
+            "fragment_ids": ["r_ok"],
+            "title": "Kept",
+            "class": "article",
+        }
+
+        def complete(system, user, meta=None, raw_response=None):
+            if '"r_fail"' in user:
+                raise APIError("upstream unavailable", request=None, body=None)
+            return json.dumps([good_article])
+
+        client.complete.side_effect = complete
+        args = [
+            "cluster",
+            "-i",
+            str(input_dir),
+            "-o",
+            str(output_dir),
+            "--model",
+            "test-model",
+            "-p",
+            _make_prompt_file(tmp_path),
+            "--max-workers",
+            "2",
+        ]
+        with (
+            patch("newspaper_reconstructor.cli.make_client", return_value=client),
+            patch("newspaper_reconstructor.reconstruct.time.sleep"),
+        ):
+            result = runner.invoke(app, args)
+            assert result.exit_code == 0, result.output
+            assert json.loads((output_dir / "ok.json").read_text()) == [good_article]
+            assert json.loads((output_dir / "failed.json").read_text()) == [
+                {"fragment_ids": ["r_fail"], "title": None, "class": "miscellaneous"},
+                {
+                    "fragment_ids": ["r_missing"],
+                    "title": None,
+                    "class": "miscellaneous",
+                },
+            ]
+            expected_fallbacks = {
+                "failed.json": {
+                    "reason": "api_error",
+                    "attempts": 3,
+                    "fragment_ids": ["r_fail", "r_missing"],
+                    "fragment_count": 2,
+                }
+            }
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "fallback_pages"
+                ]
+                == expected_fallbacks
+            )
+            assert "1 pages with miscellaneous fallbacks" in result.output
+
+            resumed = runner.invoke(app, args)
+            assert resumed.exit_code == 0, resumed.output
+            assert client.complete.call_count == 4
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "fallback_pages"
+                ]
+                == expected_fallbacks
+            )
+
+            (output_dir / "failed.json").unlink()
+            client.complete.side_effect = None
+            recovered_article = {
+                "fragment_ids": ["r_fail", "r_missing"],
+                "title": "Recovered",
+                "class": "article",
+            }
+            client.complete.return_value = json.dumps([recovered_article])
+            recovered = runner.invoke(app, args)
+            assert recovered.exit_code == 0, recovered.output
+            assert json.loads((output_dir / "failed.json").read_text()) == [
+                recovered_article
+            ]
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "fallback_pages"
+                ]
+                == {}
+            )
 
     def test_cluster_parallel(self, tmp_path):
         d = tmp_path / "fragments"

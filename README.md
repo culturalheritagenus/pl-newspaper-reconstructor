@@ -193,6 +193,13 @@ uv run article-reconstruction cluster \
 
 Accepts the same options as `classify` (see table above).
 
+Unassigned text fragments are preserved as separate `miscellaneous` articles with
+no generated titles. If all LLM attempts fail or return no valid assignments,
+every input fragment receives the same fallback. Valid article groups are left
+unchanged. `_metadata.json` records affected filenames under `fallback_pages`,
+including the reason, attempt count, and fallback fragment IDs/count; these
+records are retained when existing outputs are skipped on a resumed run.
+
 ### 3b. Run a Deterministic Baseline
 
 Runs geometry, geometry-NCD, XY-cut, XY-Cut++, or a trivial baseline without an LLM. Input must be raw module-format OCR so images and empty-text regions can inform page segmentation without appearing in predicted articles.
@@ -326,7 +333,7 @@ uv run pl-article-reconstruction bulk-process \
 | `max_workers` | Concurrent pages in `bulk-process` | `1` |
 | `article_id_prefix` | Prefix for generated `ArticleId`s | `article_` |
 
-Text regions are converted to fragments (joined line OCR text + bbox geometry); image and empty-text regions are skipped. A failed page raises in `process` and yields `None` in `bulk-process` (the framework CLI marks that file failed and keeps the checkpoint). Each article maps to an `Article` carrying its `region_ids` plus the LLM's `title` and `item_class` (and `title_en` when the prompt provides it); article IDs are sequential per page (`article_1`, …).
+Text regions are converted to fragments (joined line OCR text + bbox geometry); image and empty-text regions are skipped. Unassigned text regions become separate `miscellaneous` articles. If LLM retries are exhausted, all text fragments receive this fallback and a warning identifies the page; other processing failures still raise in `process` and yield `None` in `bulk-process`. Each article maps to an `Article` carrying its `region_ids` plus the LLM's `title` and `item_class` (and `title_en` when the prompt provides it); fallback titles are unset and article IDs are sequential per page (`article_1`, …).
 
 ### 8. Fragment statistics and prompt debugging
 

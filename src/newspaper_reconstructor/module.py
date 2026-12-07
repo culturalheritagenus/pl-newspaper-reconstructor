@@ -140,15 +140,22 @@ class ArticleReconstructionModule(
         fragments = input_to_fragments(data)
         if not fragments:
             return ArticleReconstructionOutput(articles={})
+        metadata = {}
         items = reconstruct_articles(
             fragments,
             self.client,
             self.system_prompt,
             self.user_prompt,
             max_retries=self.config.max_retries,
+            metadata=metadata,
         )
-        if items is None:
-            raise RuntimeError(f"LLM reconstruction failed for page {data.page.id}")
+        if metadata:
+            print(
+                f"Page {data.page.id}: preserved {metadata['fragment_count']} fragments "
+                f"as miscellaneous ({metadata['reason']}, "
+                f"{metadata['attempts']} attempts).",
+                file=sys.stderr,
+            )
         return items_to_articles(items, self.config.article_id_prefix)
 
     def _input_rows(self) -> Iterable[InputRow]:
@@ -159,8 +166,8 @@ class ArticleReconstructionModule(
     ) -> Iterator[ArticleReconstructionOutput | None]:
         """Process pages concurrently, in input order.
 
-        Failed pages yield None in their position: the framework's bulk CLI
-        treats None as a per-file failure and keeps processing the rest.
+        LLM failures preserve text fragments as miscellaneous singleton articles.
+        Other failed pages yield None so the framework can mark the file failed.
         """
 
         def _run(

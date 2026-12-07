@@ -179,22 +179,34 @@ class TestReconstructArticles:
         assert result[0]["fragment_ids"] == ["r_text1"]
         assert result[1]["class"] == "advertisement"
 
-    def test_propagates_llm_error_without_retry(self):
+    def test_retries_llm_errors_then_preserves_fragments(self):
         client = MagicMock()
         client.complete.side_effect = LLMError("mps out of memory")
         fragments = [
             {"id": "r_text1", "text": "Hello World"},
             {"id": "r_text2", "text": "Solo"},
         ]
-        with pytest.raises(LLMError, match="mps out of memory"):
-            reconstruct_articles(
+        metadata = {}
+        with patch("newspaper_reconstructor.reconstruct.time.sleep"):
+            result = reconstruct_articles(
                 fragments,
                 client,
                 TEST_SYSTEM_PROMPT,
                 TEST_USER_PROMPT_TEMPLATE,
                 max_retries=3,
+                metadata=metadata,
             )
-        assert client.complete.call_count == 1
+        assert result == [
+            {"fragment_ids": ["r_text1"], "title": None, "class": "miscellaneous"},
+            {"fragment_ids": ["r_text2"], "title": None, "class": "miscellaneous"},
+        ]
+        assert metadata == {
+            "reason": "llm_error",
+            "attempts": 3,
+            "fragment_ids": ["r_text1", "r_text2"],
+            "fragment_count": 2,
+        }
+        assert client.complete.call_count == 3
 
     def test_parses_json_with_think_block(self):
         client = MagicMock()
@@ -222,14 +234,27 @@ class TestReconstructArticles:
         assert len(result) == 1
         assert result[0]["title"] == "Greeting"
 
-    def test_returns_none_on_invalid_json(self):
+    def test_preserves_fragments_on_invalid_json(self):
         client = MagicMock()
         client.complete.return_value = INVALID_RESPONSE
         fragments = [{"id": "r_text1", "text": "Hello"}]
+        metadata = {}
         result = reconstruct_articles(
-            fragments, client, TEST_SYSTEM_PROMPT, TEST_USER_PROMPT_TEMPLATE
+            fragments,
+            client,
+            TEST_SYSTEM_PROMPT,
+            TEST_USER_PROMPT_TEMPLATE,
+            metadata=metadata,
         )
-        assert result is None
+        assert result == [
+            {"fragment_ids": ["r_text1"], "title": None, "class": "miscellaneous"}
+        ]
+        assert metadata == {
+            "reason": "invalid_response",
+            "attempts": 3,
+            "fragment_ids": ["r_text1"],
+            "fragment_count": 1,
+        }
 
     def test_all_fragment_ids_from_input(self):
         client = MagicMock()
@@ -336,12 +361,13 @@ class TestReconstructArticles:
         assert len(result) == 2
         assert client.complete.call_count == 2
 
-    def test_returns_none_after_all_retries_fail(self):
+    def test_preserves_fragments_after_all_api_retries_fail(self):
         from openai import APIError
 
         client = MagicMock()
         client.complete.side_effect = APIError(message="500", request=None, body=None)
         fragments = [{"id": "r_text1", "text": "Hello World"}]
+        metadata = {}
         with patch("newspaper_reconstructor.reconstruct.time.sleep"):
             result = reconstruct_articles(
                 fragments,
@@ -349,8 +375,13 @@ class TestReconstructArticles:
                 TEST_SYSTEM_PROMPT,
                 TEST_USER_PROMPT_TEMPLATE,
                 max_retries=2,
+                metadata=metadata,
             )
-        assert result is None
+        assert result == [
+            {"fragment_ids": ["r_text1"], "title": None, "class": "miscellaneous"}
+        ]
+        assert metadata["reason"] == "api_error"
+        assert metadata["attempts"] == 2
         assert client.complete.call_count == 2
 
     def test_retries_on_timeout_error(self):
@@ -363,6 +394,7 @@ class TestReconstructArticles:
             {"id": "r_text1", "text": "Hello World"},
             {"id": "r_text2", "text": "Ad text"},
         ]
+        metadata = {}
         with patch("newspaper_reconstructor.reconstruct.time.sleep"):
             result = reconstruct_articles(
                 fragments,
@@ -370,9 +402,94 @@ class TestReconstructArticles:
                 TEST_SYSTEM_PROMPT,
                 TEST_USER_PROMPT_TEMPLATE,
                 max_retries=3,
+                metadata=metadata,
             )
-        assert result is None
+        assert result == [
+            {"fragment_ids": ["r_text1"], "title": None, "class": "miscellaneous"},
+            {"fragment_ids": ["r_text2"], "title": None, "class": "miscellaneous"},
+        ]
+        assert metadata["reason"] == "timeout"
+        assert metadata["attempts"] == 3
         assert client.complete.call_count == 3
+
+    def test_preserves_groups_and_appends_unassigned_fragments_in_input_order(self):
+        client = MagicMock()
+        article = {
+            "fragment_ids": ["r_2", "r_4"],
+            "title": "Kept",
+            "title_en": "Original translation",
+            "class": "article",
+        }
+        client.complete.return_value = json.dumps([article])
+        fragments = [
+            {"id": "r_3", "text": "Three"},
+            {"id": "r_2", "text": "Two"},
+            {"id": "r_1", "text": "One"},
+            {"id": "r_4", "text": "Four"},
+        ]
+        original_fragments = json.loads(json.dumps(fragments))
+        metadata = {}
+        result = reconstruct_articles(
+            fragments,
+            client,
+            TEST_SYSTEM_PROMPT,
+            TEST_USER_PROMPT_TEMPLATE,
+            metadata=metadata,
+        )
+        assert result == [
+            article,
+            {"fragment_ids": ["r_3"], "title": None, "class": "miscellaneous"},
+            {"fragment_ids": ["r_1"], "title": None, "class": "miscellaneous"},
+        ]
+        assert fragments == original_fragments
+        assert metadata == {
+            "reason": "unassigned_fragments",
+            "attempts": 1,
+            "fragment_ids": ["r_3", "r_1"],
+            "fragment_count": 2,
+        }
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "[]",
+            '[{"fragment_ids": ["unknown"]}]',
+            '[{"fragment_ids": [null, 1, {}, []]}]',
+        ],
+    )
+    def test_retries_unusable_assignments_before_fallback(self, response):
+        client = MagicMock()
+        client.complete.return_value = response
+        metadata = {}
+        result = reconstruct_articles(
+            [{"id": "r_1", "text": "Hello"}],
+            client,
+            TEST_SYSTEM_PROMPT,
+            TEST_USER_PROMPT_TEMPLATE,
+            metadata=metadata,
+        )
+        assert result == [
+            {"fragment_ids": ["r_1"], "title": None, "class": "miscellaneous"}
+        ]
+        assert metadata["reason"] == "invalid_response"
+        assert metadata["attempts"] == 3
+        assert client.complete.call_count == 3
+
+    def test_empty_input_skips_llm(self):
+        client = MagicMock()
+        metadata = {}
+        assert (
+            reconstruct_articles(
+                [],
+                client,
+                TEST_SYSTEM_PROMPT,
+                TEST_USER_PROMPT_TEMPLATE,
+                metadata=metadata,
+            )
+            == []
+        )
+        assert metadata == {}
+        client.complete.assert_not_called()
 
 
 # ─── classify_fragments ───────────────────────────────────────────────────────
@@ -432,7 +549,9 @@ class TestErrorLogging:
             TEST_USER_PROMPT_TEMPLATE,
             max_retries=1,
         )
-        assert result is None
+        assert result == [
+            {"fragment_ids": ["r1"], "title": None, "class": "miscellaneous"}
+        ]
         err = capsys.readouterr().err
         assert "finish_reason=length" in err
         assert "TRUNCATED-TAIL" in err
