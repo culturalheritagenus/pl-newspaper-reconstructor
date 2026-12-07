@@ -193,12 +193,19 @@ uv run article-reconstruction cluster \
 
 Accepts the same options as `classify` (see table above).
 
+After the LLM response, multi-region `advertisement` groups are split into one
+advertisement per region, preserving region order, titles, and other metadata.
+Single-region advertisements and groups with other classes are unchanged.
+`_metadata.json` records the original valid region-ID groups under
+`advertisement_splits`, keyed by filename.
+
 Unassigned text fragments are preserved as separate `miscellaneous` articles with
 no generated titles. If all LLM attempts fail or return no valid assignments,
-every input fragment receives the same fallback. Valid article groups are left
+every input fragment receives the same fallback. Valid non-advertisement groups are left
 unchanged. `_metadata.json` records affected filenames under `fallback_pages`,
 including the reason, attempt count, and fallback fragment IDs/count; these
-records are retained when existing outputs are skipped on a resumed run.
+records and advertisement splits are retained when existing outputs are skipped
+on a resumed run.
 
 ### 3b. Run a Deterministic Baseline
 

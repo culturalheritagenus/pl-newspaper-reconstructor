@@ -279,21 +279,28 @@ class TestProcess:
         client = MagicMock()
         client.complete.return_value = (
             '[{"fragment_ids": ["r_1", "r_2"], "title": "t", "class": "article"},'
-            ' {"fragment_ids": ["r_3"], "title": "u", "class": "advertisement"}]'
+            ' {"fragment_ids": ["r_4", "r_3"], "title": "u",'
+            ' "title_en": "Ad", "class": "advertisement"}]'
         )
         module = self.make_module(client, self.make_prompt_file(tmp_path))
         regions = [
             make_text_region("r_1", ["a"]),
             make_text_region("r_2", ["b"]),
             make_text_region("r_3", ["c"]),
+            make_text_region("r_4", ["d"]),
         ]
         out = module.process(make_input(regions))
-        assert list(out.articles) == ["article_1", "article_2"]
+        assert list(out.articles) == ["article_1", "article_2", "article_3"]
         assert out.articles["article_1"].region_ids == ["r_1", "r_2"]
         assert out.articles["article_1"].title == "t"
         assert out.articles["article_1"].item_class == "article"
         assert out.articles["article_1"].title_en is None
-        assert out.articles["article_2"].region_ids == ["r_3"]
+        assert out.articles["article_2"].region_ids == ["r_4"]
+        assert out.articles["article_3"].region_ids == ["r_3"]
+        for aid in ("article_2", "article_3"):
+            assert out.articles[aid].item_class == "advertisement"
+            assert out.articles[aid].title == "u"
+            assert out.articles[aid].title_en == "Ad"
 
     def test_empty_llm_items_preserve_text_as_miscellaneous(self, tmp_path):
         client = MagicMock()

@@ -260,7 +260,8 @@ class TestE2EEtl:
 
 
 class TestE2ECluster:
-    def test_cluster_module_format(self, tmp_path):
+    @pytest.mark.parametrize("module_format", [False, True])
+    def test_cluster_splits_ads_in_both_formats(self, tmp_path, module_format):
         d = tmp_path / "fragments"
         d.mkdir()
         (d / "page1.json").write_text(
@@ -269,16 +270,31 @@ class TestE2ECluster:
                     {"id": "r_1", "text": "Hello"},
                     {"id": "r_2", "text": "World"},
                     {"id": "r_3", "text": "Ad"},
+                    {"id": "r_4", "text": "Another ad"},
+                    {"id": "r_missing", "text": "Unassigned"},
                 ]
             ),
             encoding="utf-8",
         )
         out_dir = tmp_path / "reconstructions"
         prompt_file = _make_prompt_file(tmp_path)
+        client = _mock_client()
+        client.complete.return_value = json.dumps(
+            [
+                {
+                    "fragment_ids": ["r_1", "r_2"],
+                    "title": "News article",
+                    "class": "article",
+                },
+                {
+                    "fragment_ids": ["r_4", "r_3"],
+                    "title": "Ad",
+                    "class": "advertisement",
+                },
+            ]
+        )
 
-        with patch(
-            "newspaper_reconstructor.cli.make_client", return_value=_mock_client()
-        ):
+        with patch("newspaper_reconstructor.cli.make_client", return_value=client):
             result = runner.invoke(
                 app,
                 [
@@ -291,17 +307,64 @@ class TestE2ECluster:
                     "test-model",
                     "-p",
                     prompt_file,
-                    "--module-format",
+                    *(["--module-format"] if module_format else []),
                 ],
             )
         assert result.exit_code == 0
 
         data = json.loads((out_dir / "page1.json").read_text())
-        assert isinstance(data, dict)
-        assert set(data.keys()) == {"articles"}
-        assert set(data["articles"].keys()) == {"article_1", "article_2"}
-        assert data["articles"]["article_1"]["region_ids"] == ["r_1", "r_2"]
-        assert data["articles"]["article_1"]["item_class"] == "article"
+        if module_format:
+            assert set(data) == {"articles"}
+            articles = data["articles"]
+            assert list(articles) == [
+                "article_1",
+                "article_2",
+                "article_3",
+                "article_4",
+            ]
+            assert articles["article_1"]["region_ids"] == ["r_1", "r_2"]
+            assert articles["article_1"]["item_class"] == "article"
+            assert articles["article_1"]["title"] == "News article"
+            assert articles["article_2"]["region_ids"] == ["r_4"]
+            assert articles["article_3"]["region_ids"] == ["r_3"]
+            for aid in ("article_2", "article_3"):
+                assert articles[aid]["item_class"] == "advertisement"
+                assert articles[aid]["title"] == "Ad"
+            assert articles["article_4"]["region_ids"] == ["r_missing"]
+            assert articles["article_4"]["item_class"] == "miscellaneous"
+        else:
+            assert data == [
+                {
+                    "fragment_ids": ["r_1", "r_2"],
+                    "title": "News article",
+                    "class": "article",
+                },
+                {
+                    "fragment_ids": ["r_4"],
+                    "title": "Ad",
+                    "class": "advertisement",
+                },
+                {
+                    "fragment_ids": ["r_3"],
+                    "title": "Ad",
+                    "class": "advertisement",
+                },
+                {
+                    "fragment_ids": ["r_missing"],
+                    "title": None,
+                    "class": "miscellaneous",
+                },
+            ]
+        metadata = json.loads((out_dir / "_metadata.json").read_text())
+        assert metadata["fallback_pages"] == {
+            "page1.json": {
+                "reason": "unassigned_fragments",
+                "attempts": 1,
+                "fragment_ids": ["r_missing"],
+                "fragment_count": 1,
+            }
+        }
+        assert metadata["advertisement_splits"] == {"page1.json": [["r_4", "r_3"]]}
 
     def test_cluster_dir(self, tmp_path):
         d = tmp_path / "fragments"
@@ -459,16 +522,14 @@ class TestE2ECluster:
         }
         assert "1 pages with miscellaneous fallbacks" in result.output
 
-    def test_parallel_failure_metadata_survives_resume_and_clears_on_recovery(
-        self, tmp_path
-    ):
+    def test_parallel_metadata_survives_resume_and_clears_on_recovery(self, tmp_path):
         from openai import APIError
 
         input_dir = tmp_path / "fragments"
         input_dir.mkdir()
         for name, ids in (
             ("failed", ["r_fail", "r_missing"]),
-            ("ok", ["r_ok"]),
+            ("ok", ["r_ok", "r_ok2", "r_ok3", "r_ok4"]),
         ):
             (input_dir / f"{name}.json").write_text(
                 json.dumps([{"id": fid, "text": fid} for fid in ids]),
@@ -476,16 +537,23 @@ class TestE2ECluster:
             )
         output_dir = tmp_path / "out"
         client = MagicMock()
-        good_article = {
-            "fragment_ids": ["r_ok"],
-            "title": "Kept",
-            "class": "article",
-        }
+        advertisements = [
+            {
+                "fragment_ids": ["r_ok2", "r_ok"],
+                "title": "Ad one",
+                "class": "advertisement",
+            },
+            {
+                "fragment_ids": ["r_ok4", "r_ok3"],
+                "title": "Ad two",
+                "class": "advertisement",
+            },
+        ]
 
         def complete(system, user, meta=None, raw_response=None):
             if '"r_fail"' in user:
                 raise APIError("upstream unavailable", request=None, body=None)
-            return json.dumps([good_article])
+            return json.dumps(advertisements)
 
         client.complete.side_effect = complete
         args = [
@@ -507,7 +575,14 @@ class TestE2ECluster:
         ):
             result = runner.invoke(app, args)
             assert result.exit_code == 0, result.output
-            assert json.loads((output_dir / "ok.json").read_text()) == [good_article]
+            ad_items = json.loads((output_dir / "ok.json").read_text())
+            assert [item["fragment_ids"] for item in ad_items] == [
+                ["r_ok2"],
+                ["r_ok"],
+                ["r_ok4"],
+                ["r_ok3"],
+            ]
+            assert all(item["class"] == "advertisement" for item in ad_items)
             assert json.loads((output_dir / "failed.json").read_text()) == [
                 {"fragment_ids": ["r_fail"], "title": None, "class": "miscellaneous"},
                 {
@@ -524,11 +599,18 @@ class TestE2ECluster:
                     "fragment_count": 2,
                 }
             }
+            expected_splits = {"ok.json": [["r_ok2", "r_ok"], ["r_ok4", "r_ok3"]]}
             assert (
                 json.loads((output_dir / "_metadata.json").read_text())[
                     "fallback_pages"
                 ]
                 == expected_fallbacks
+            )
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "advertisement_splits"
+                ]
+                == expected_splits
             )
             assert "1 pages with miscellaneous fallbacks" in result.output
 
@@ -540,6 +622,12 @@ class TestE2ECluster:
                     "fallback_pages"
                 ]
                 == expected_fallbacks
+            )
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "advertisement_splits"
+                ]
+                == expected_splits
             )
 
             (output_dir / "failed.json").unlink()
@@ -558,6 +646,29 @@ class TestE2ECluster:
             assert (
                 json.loads((output_dir / "_metadata.json").read_text())[
                     "fallback_pages"
+                ]
+                == {}
+            )
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "advertisement_splits"
+                ]
+                == expected_splits
+            )
+
+            (output_dir / "ok.json").unlink()
+            recovered_ads = {
+                "fragment_ids": ["r_ok", "r_ok2", "r_ok3", "r_ok4"],
+                "title": "No longer classified as ads",
+                "class": "article",
+            }
+            client.complete.return_value = json.dumps([recovered_ads])
+            reprocessed = runner.invoke(app, args)
+            assert reprocessed.exit_code == 0, reprocessed.output
+            assert json.loads((output_dir / "ok.json").read_text()) == [recovered_ads]
+            assert (
+                json.loads((output_dir / "_metadata.json").read_text())[
+                    "advertisement_splits"
                 ]
                 == {}
             )

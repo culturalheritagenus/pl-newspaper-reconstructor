@@ -86,6 +86,7 @@ class StageContext:
     save_raw: bool = False
     module_format: bool = False
     fallback_pages: dict[str, dict] = field(default_factory=dict)
+    advertisement_splits: dict[str, list[list[str]]] = field(default_factory=dict)
 
 
 def _run_batch(
@@ -148,6 +149,7 @@ def _save_stage_metadata(
     parsed_model_kwargs: dict,
     execution_time_seconds: float,
     fallback_pages: dict[str, dict] | None = None,
+    advertisement_splits: dict[str, list[list[str]]] | None = None,
 ) -> None:
     prompt_name = os.path.splitext(os.path.basename(prompt_file))[0]
     metadata = {
@@ -161,6 +163,8 @@ def _save_stage_metadata(
     }
     if fallback_pages is not None:
         metadata["fallback_pages"] = fallback_pages
+    if advertisement_splits is not None:
+        metadata["advertisement_splits"] = advertisement_splits
     metadata_path = os.path.join(output_folder, "_metadata.json")
     with open(metadata_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
@@ -224,6 +228,7 @@ def _run_llm_stage(
     sys_prompt, user_prompt = load_prompt(prompt_file)
     files = _list_stage_files(input_folder, page_id, sample_size, seed)
     fallback_pages = {}
+    advertisement_splits = {}
     metadata_path = os.path.join(output_folder, "_metadata.json")
     if os.path.exists(metadata_path):
         with open(metadata_path, encoding="utf-8") as f:
@@ -231,6 +236,13 @@ def _run_llm_stage(
         fallback_pages = {
             fname: details
             for fname, details in previous_metadata.get("fallback_pages", {}).items()
+            if os.path.exists(os.path.join(output_folder, fname))
+        }
+        advertisement_splits = {
+            fname: groups
+            for fname, groups in previous_metadata.get(
+                "advertisement_splits", {}
+            ).items()
             if os.path.exists(os.path.join(output_folder, fname))
         }
 
@@ -244,6 +256,7 @@ def _run_llm_stage(
         save_raw=save_raw,
         module_format=module_format,
         fallback_pages=fallback_pages,
+        advertisement_splits=advertisement_splits,
     )
 
     start_time = time.time()
@@ -260,6 +273,7 @@ def _run_llm_stage(
         parsed_model_kwargs,
         execution_time_seconds,
         fallback_pages=ctx.fallback_pages,
+        advertisement_splits=ctx.advertisement_splits,
     )
 
     fallback_count = sum(fname in ctx.fallback_pages for fname in files)
@@ -349,6 +363,11 @@ def _cluster_process(fname: str, lock: threading.Lock, ctx: StageContext) -> boo
         json.dump(articles, f, indent=2, ensure_ascii=False)
 
     with lock:
+        splits = metadata.pop("advertisement_splits", None)
+        if splits:
+            ctx.advertisement_splits[fname] = splits
+        else:
+            ctx.advertisement_splits.pop(fname, None)
         if metadata:
             ctx.fallback_pages[fname] = metadata
             typer.echo(
