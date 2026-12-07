@@ -1,0 +1,219 @@
+import json
+
+import pytest
+
+from scripts.validate_reconstruction import build_report, main
+
+
+def _write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+@pytest.mark.parametrize(
+    ("groups", "count", "findings", "status"),
+    [
+        ([], 0, 1, "**empty-reconstruction**"),
+        ([[]], 0, 1, "**empty-reconstruction**"),
+        ([["a"]], 1, 1, "**few-reconstructed-regions**"),
+        ([["a", "b", "c", "d"]], 4, 1, "**few-reconstructed-regions**"),
+        ([["a", "b", "c", "d", "e"]], 5, 0, "OK"),
+        (
+            [["a", "b", "c", "d"], ["a", "a"]],
+            4,
+            1,
+            "**few-reconstructed-regions**",
+        ),
+    ],
+)
+def test_counts_unique_regions(
+    tmp_path, module_output, groups, count, findings, status
+):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", dict.fromkeys("abcde", "text"))
+    if module_output:
+        output = {
+            "articles": {
+                str(index): {"region_ids": ids} for index, ids in enumerate(groups)
+            }
+        }
+    else:
+        output = [{"fragment_ids": ids} for ids in groups]
+    _write_json(reconstructions / "page.json", output)
+
+    report = build_report(reconstructions, inputs)
+
+    assert f"| page | {count} | {findings} | {status} | — |" in report
+    assert f"Regions: {count} reconstructed" in report
+
+
+def test_unknown_ids_are_checked_against_matching_page(tmp_path):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", {"a": "text"})
+    _write_json(inputs / "other_page.json", {"wrong_b": "text"})
+    _write_json(
+        reconstructions / "page.json",
+        [{"fragment_ids": ["a", "wrong_b", "wrong_a"]}],
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    assert (
+        "| page | 3 | 3 | **few-reconstructed-regions, unknown-region-id** | wrong_a, wrong_b |"
+        in report
+    )
+    assert "Pages: 1 validated, 0 failed to load/validate" in report
+    assert "Pages with findings: 1" in report
+    assert "Findings: 3" in report
+    assert "| empty-reconstruction | 0 | 0.00 |" in report
+    assert "| few-reconstructed-regions | 1 | 1.00 |" in report
+    assert "| unknown-region-id | 2 | 2.00 |" in report
+
+
+def test_report_checks_every_reconstructed_page_and_skips_metadata(tmp_path):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "a.json", dict.fromkeys("abcde", "text"))
+    _write_json(inputs / "b.json", {"a": "text"})
+    _write_json(inputs / "input_only.json", {"a": "text"})
+    _write_json(reconstructions / "b.json", [])
+    _write_json(reconstructions / "a.json", [{"fragment_ids": list("abcde")}])
+    _write_json(inputs / "c.json", {"a": "text"})
+    _write_json(inputs / "d.json", {"a": "text"})
+    _write_json(reconstructions / "c.json", [{"fragment_ids": ["a", "invented"]}])
+    _write_json(reconstructions / "d.json", [{"fragment_ids": ["a"]}])
+    (reconstructions / "_metadata.json").write_text("not page JSON", encoding="utf-8")
+
+    report = build_report(reconstructions, inputs)
+
+    summary, _ = report.split("## Pages with the most findings", 1)
+    assert "Pages: 4 validated, 0 failed to load/validate" in summary
+    assert "Pages with findings: 3" in summary
+    assert "Regions: 8 reconstructed" in summary
+    assert "Findings: 4" in summary
+    assert "| empty-reconstruction | 1 | 0.25 |" in summary
+    assert "| few-reconstructed-regions | 2 | 0.50 |" in summary
+    assert "| unknown-region-id | 1 | 0.25 |" in summary
+    assert "| a | 5 | 0 | OK | — |" in report
+    assert "| b | 0 | 1 | **empty-reconstruction** | — |" in report
+    assert report.index("| c |") < report.index("| b |")
+    assert report.index("| b |") < report.index("| d |") < report.index("| a |")
+    assert "input_only" not in report
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"a": "text"},
+        [{"id": "a", "text": "text"}],
+        {"page": {"id": "page"}, "regions": [{"id": "a", "line_ocr": []}]},
+    ],
+)
+def test_cli_accepts_existing_input_formats(tmp_path, monkeypatch, capsys, data):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", data)
+    _write_json(
+        reconstructions / "page.json", {"articles": {"one": {"region_ids": ["a"]}}}
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "validate_reconstruction.py",
+            "--reconstructions-dir",
+            str(reconstructions),
+            "--input-dir",
+            str(inputs),
+        ],
+    )
+
+    main()
+
+    assert (
+        "| page | 1 | 1 | **few-reconstructed-regions** | — |"
+        in capsys.readouterr().out
+    )
+
+
+def test_missing_input_is_reported_as_a_load_failure(tmp_path):
+    _write_json(tmp_path / "reconstructions" / "page.json", [])
+
+    report = build_report(tmp_path / "reconstructions", tmp_path / "inputs")
+
+    assert "Pages: 0 validated, 1 failed to load/validate" in report
+    assert "Pages with findings: 0" in report
+    assert "Findings: 0" in report
+    assert "| empty-reconstruction | 0 | 0.00 |" in report
+    assert "## Pages failed to load/validate" in report
+    assert "page.json" in report
+
+
+def test_no_reconstructed_pages_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match="No reconstruction JSON files found"):
+        build_report(tmp_path / "reconstructions", tmp_path / "inputs")
+
+
+def test_unknown_ids_are_findings_even_with_five_or_more_regions(tmp_path):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", dict.fromkeys("abcd", "text"))
+    _write_json(
+        reconstructions / "page.json",
+        [{"fragment_ids": list("abcdef") + ["f"]}],
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    assert "| few-reconstructed-regions | 0 | 0.00 |" in report
+    assert "| unknown-region-id | 2 | 2.00 |" in report
+    assert "| page | 6 | 2 | **unknown-region-id** | e, f |" in report
+
+
+@pytest.mark.parametrize("malformed_input", [False, True])
+def test_bad_json_is_reported_without_skipping_other_pages(tmp_path, malformed_input):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    for page in ("bad", "good"):
+        _write_json(inputs / f"{page}.json", dict.fromkeys("abcde", "text"))
+        _write_json(reconstructions / f"{page}.json", [{"fragment_ids": list("abcde")}])
+    bad_dir = inputs if malformed_input else reconstructions
+    (bad_dir / "bad.json").write_text("{", encoding="utf-8")
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Pages: 1 validated, 1 failed to load/validate" in report
+    assert "Pages with findings: 0" in report
+    assert "Regions: 5 reconstructed" in report
+    assert "Findings: 0" in report
+    assert "| good | 5 | 0 | OK | — |" in report
+    assert "| bad |" in report.split("## Pages failed to load/validate", 1)[1]
+
+
+@pytest.mark.parametrize(
+    ("input_data", "output_data"),
+    [
+        ({"a": "text"}, {"articles": []}),
+        ({"a": "text"}, [{"fragment_ids": "abcde"}]),
+        ({"a": "text"}, [{"fragment_ids": [1]}]),
+        ({"a": "text"}, None),
+        ({"page": {}, "regions": {}}, []),
+        ([{"id": 1}], []),
+        (None, []),
+    ],
+)
+def test_invalid_region_data_is_not_treated_as_an_empty_page(
+    tmp_path, input_data, output_data
+):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(inputs / "page.json", input_data)
+    _write_json(reconstructions / "page.json", output_data)
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Pages: 0 validated, 1 failed to load/validate" in report
+    assert "Findings: 0" in report
+    assert "| empty-reconstruction | 0 | 0.00 |" in report
