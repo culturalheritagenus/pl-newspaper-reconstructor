@@ -10,6 +10,20 @@ def _write_json(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def _reconstruction_output(items, module_output):
+    if not module_output:
+        return items
+    keys = {"fragment_ids": "region_ids", "class": "item_class"}
+    return {
+        "articles": {
+            f"article_{index}": {
+                keys.get(key, key): value for key, value in item.items()
+            }
+            for index, item in enumerate(items, start=1)
+        }
+    }
+
+
 @pytest.mark.parametrize("module_output", [False, True])
 @pytest.mark.parametrize(
     ("groups", "count", "findings", "status"),
@@ -257,6 +271,12 @@ def test_bad_json_is_reported_without_skipping_other_pages(tmp_path, malformed_i
         ({"a": "text"}, [{"fragment_ids": "abcde"}]),
         ({"a": "text"}, [{"fragment_ids": [1]}]),
         ({"a": "text"}, None),
+        ({"a": None}, []),
+        ([{"id": "a", "text": 7}], []),
+        (
+            {"page": {}, "regions": [{"id": "a", "line_ocr": [{"text": None}]}]},
+            [],
+        ),
         ({"page": {}, "regions": {}}, []),
         ([{"id": 1}], []),
         (None, []),
@@ -495,3 +515,238 @@ def test_processing_diagnostic_cells_are_escaped(tmp_path):
     assert "<retry>" not in report
     assert "Metadata warning:" not in report
     assert "Findings: 0" in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+@pytest.mark.parametrize("input_format", ["mapping", "fragments", "module"])
+@pytest.mark.parametrize("region_ids", [list("abcde"), list("edcba")])
+@pytest.mark.parametrize(
+    ("first", "second", "title", "matches"),
+    [
+        ("body", "prefix عنوان الخبر suffix", "عنوان الخبر", True),
+        ("خبر \n\t اليوم", "body", " \tخبر\u00a0اليوم\n", True),
+        ("ﻻ خبر", "body", "لا خبر", True),
+        ("Cafe\u0301 report", "body", "Café report", True),
+        ("الطويل", "العنوان", "العنوان الطويل", False),
+        ("الطويل", "العنوان", "الطويل العنوان", False),
+        ("آخر خبر", "عنوان نص", "عنوان خبر", False),
+        ("عنوان؟", "body", "عنوان!", False),
+        ("ک", "body", "ك", False),
+    ],
+)
+def test_article_title_matches_assigned_ocr(
+    tmp_path, module_output, input_format, region_ids, first, second, title, matches
+):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    texts = {"a": first, "b": second, **dict.fromkeys("cde", "body")}
+    if input_format == "mapping":
+        source = texts
+    elif input_format == "fragments":
+        source = [{"id": region_id, "text": text} for region_id, text in texts.items()]
+    else:
+        source = {
+            "page": {"id": "page"},
+            "regions": [
+                {
+                    "id": region_id,
+                    "line_ocr": [{"text": line} for line in text.splitlines()],
+                }
+                for region_id, text in texts.items()
+            ],
+        }
+    _write_json(inputs / "page.json", source)
+    _write_json(
+        reconstructions / "page.json",
+        _reconstruction_output(
+            [{"fragment_ids": region_ids, "class": "article", "title": title}],
+            module_output,
+        ),
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    count = int(not matches)
+    assert "Pages: 1 validated, 0 failed to load/validate" in report
+    assert "Titles checked: 1" in report
+    assert f"| title-not-in-fragments | {count} | {count:.2f} |" in report
+    assert f"Findings: {count}" in report
+    if matches:
+        assert "| page | 5 | 0 | OK | — |" in report
+        assert "No unmatched titles." in report
+    else:
+        article_id = "article_1" if module_output else "1"
+        assert "| page | 5 | 1 | **title-not-in-fragments** | — |" in report
+        assert f"| page | {article_id} | {title} | {', '.join(region_ids)} |" in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+@pytest.mark.parametrize("location", ["unassigned", "other-article", "other-page"])
+def test_article_title_does_not_match_unrelated_text(tmp_path, module_output, location):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    texts = dict.fromkeys("abcde", "body")
+    if location == "unassigned":
+        texts["unassigned"] = "Unrelated headline"
+    elif location == "other-article":
+        texts["c"] = "Unrelated headline"
+    else:
+        _write_json(inputs / "other.json", {"a": "Unrelated headline"})
+    _write_json(inputs / "page.json", texts)
+    _write_json(
+        reconstructions / "page.json",
+        _reconstruction_output(
+            [
+                {
+                    "fragment_ids": ["a", "b"],
+                    "class": "article",
+                    "title": "Unrelated headline",
+                },
+                {"fragment_ids": list("cde"), "class": "miscellaneous"},
+            ],
+            module_output,
+        ),
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    article_id = "article_1" if module_output else "1"
+    assert "Titles checked: 1" in report
+    assert "| title-not-in-fragments | 1 | 1.00 |" in report
+    assert f"| page | {article_id} | Unrelated headline | a, b |" in report
+    assert "Findings: 1" in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+def test_only_nonempty_original_article_titles_are_checked(tmp_path, module_output):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    _write_json(
+        inputs / "page.json",
+        {**dict.fromkeys("abcdefg", "body"), "h": "Visible headline"},
+    )
+    items = [
+        {"fragment_ids": ["a"], "class": "article"},
+        {"fragment_ids": ["b"], "class": "article", "title": None},
+        {"fragment_ids": ["c"], "class": "article", "title": ""},
+        {"fragment_ids": ["d"], "class": "article", "title": " \t\n"},
+        {"fragment_ids": ["e"], "class": "advertisement", "title": "Ad description"},
+        {"fragment_ids": ["f"], "class": "miscellaneous", "title": "Other description"},
+        {"fragment_ids": ["g"], "title": "Unclassified description"},
+        {
+            "fragment_ids": ["h"],
+            "class": "article",
+            "title": "Visible headline",
+            "title_ms": "Translated title",
+            "title_en": "Another translation",
+        },
+    ]
+    _write_json(
+        reconstructions / "page.json", _reconstruction_output(items, module_output)
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Titles checked: 1" in report
+    assert "Findings: 0" in report
+    assert "| page | 8 | 0 | OK | — |" in report
+    assert "No unmatched titles." in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+def test_title_findings_count_articles_and_rank_pages(tmp_path, module_output):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    for page in ("clean", "unmatched"):
+        _write_json(inputs / f"{page}.json", dict.fromkeys("abcde", "Actual headline"))
+        items = [
+            {
+                "fragment_ids": ["a", "b"],
+                "class": "article",
+                "title": "Actual headline",
+            },
+            {
+                "fragment_ids": list("cde"),
+                "class": "article",
+                "title": "Actual headline",
+            },
+        ]
+        if page == "unmatched":
+            items[0]["title"] = "First invented headline"
+            items[1]["title"] = "Second invented headline"
+        _write_json(
+            reconstructions / f"{page}.json",
+            _reconstruction_output(items, module_output),
+        )
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Titles checked: 4" in report
+    assert "| title-not-in-fragments | 2 | 1.00 |" in report
+    assert "Pages with findings: 1" in report
+    assert "Findings: 2" in report
+    assert "| unmatched | 5 | 2 | **title-not-in-fragments** | — |" in report
+    assert report.index("| unmatched |") < report.index("| clean |")
+    assert "First invented headline" in report
+    assert "Second invented headline" in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+@pytest.mark.parametrize("title", [7, True, [], {}])
+def test_invalid_title_is_a_page_validation_failure(tmp_path, module_output, title):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    for page, page_title in (("bad", title), ("good", "Actual headline")):
+        _write_json(inputs / f"{page}.json", dict.fromkeys("abcde", "Actual headline"))
+        _write_json(
+            reconstructions / f"{page}.json",
+            _reconstruction_output(
+                [
+                    {
+                        "fragment_ids": list("abcde"),
+                        "class": "article",
+                        "title": page_title,
+                    }
+                ],
+                module_output,
+            ),
+        )
+
+    report = build_report(reconstructions, inputs)
+
+    assert "Pages: 1 validated, 1 failed to load/validate" in report
+    assert "Titles checked: 1" in report
+    assert "Findings: 0" in report
+    assert "| good | 5 | 0 | OK | — |" in report
+    assert "| bad | Article titles must be strings or null |" in report
+
+
+@pytest.mark.parametrize("module_output", [False, True])
+def test_unmatched_title_details_are_escaped(tmp_path, module_output):
+    inputs = tmp_path / "inputs"
+    reconstructions = tmp_path / "reconstructions"
+    region_ids = ["r|one", "b", "c", "d", "e"]
+    _write_json(inputs / "page.json", dict.fromkeys(region_ids, "body"))
+    _write_json(
+        reconstructions / "page.json",
+        _reconstruction_output(
+            [
+                {
+                    "fragment_ids": region_ids,
+                    "class": "article",
+                    "title": "Invented | <headline>\nnext",
+                }
+            ],
+            module_output,
+        ),
+    )
+
+    report = build_report(reconstructions, inputs)
+
+    article_id = "article_1" if module_output else "1"
+    assert (
+        f"| page | {article_id} | Invented \\| &lt;headline&gt; next | "
+        r"r\|one, b, c, d, e |"
+    ) in report
+    assert "<headline>" not in report
+    assert "| title-not-in-fragments | 1 | 1.00 |" in report

@@ -7,23 +7,31 @@ from datetime import datetime
 from hashlib import sha256
 from html import escape
 from pathlib import Path
+from unicodedata import normalize
 
 
-def _input_ids(data: list[dict] | dict) -> set[str]:
+def _input_texts(data: list[dict] | dict) -> dict[str, str]:
     if isinstance(data, list):
-        ids = {fragment["id"] for fragment in data}
+        texts = {fragment["id"]: fragment["text"] for fragment in data}
     elif isinstance(data, dict):
         if "page" in data and "regions" in data:
             if not isinstance(data["regions"], list):
                 raise TypeError("Input regions must be a list")
-            ids = {region["id"] for region in data["regions"]}
+            texts = {
+                region["id"]: " ".join(
+                    line["text"] for line in (region.get("line_ocr") or [])
+                )
+                for region in data["regions"]
+            }
         else:
-            ids = set(data)
+            texts = data
     else:
         raise TypeError("Input must be a fragment list, article mapping, or module OCR")
-    if any(not isinstance(region_id, str) for region_id in ids):
+    if any(not isinstance(region_id, str) for region_id in texts):
         raise TypeError("Input region IDs must be strings")
-    return ids
+    if any(not isinstance(text, str) for text in texts.values()):
+        raise TypeError("Input fragment texts must be strings")
+    return texts
 
 
 def _reconstructed_ids(data: list[dict] | dict) -> set[str]:
@@ -53,6 +61,37 @@ def _only_miscellaneous_articles(data: list[dict] | dict) -> bool:
         articles = data
         class_key = "class"
     return all(article.get(class_key) == "miscellaneous" for article in articles)
+
+
+def _article_title_findings(
+    data: list[dict] | dict, texts: dict[str, str]
+) -> tuple[int, list[tuple[str, str, list[str]]]]:
+    if isinstance(data, dict):
+        articles = data["articles"].items()
+        class_key, region_key = "item_class", "region_ids"
+    else:
+        articles = ((str(index), item) for index, item in enumerate(data, start=1))
+        class_key, region_key = "class", "fragment_ids"
+    checked = 0
+    unmatched = []
+    for article_id, article in articles:
+        title = article.get("title")
+        if article.get(class_key) != "article" or title is None:
+            continue
+        if not isinstance(title, str):
+            raise TypeError("Article titles must be strings or null")
+        normalized_title = " ".join(normalize("NFKC", title).split())
+        if not normalized_title:
+            continue
+        checked += 1
+        region_ids = article[region_key]
+        if not any(
+            normalized_title
+            in " ".join(normalize("NFKC", texts.get(region_id, "")).split())
+            for region_id in region_ids
+        ):
+            unmatched.append((article_id, title, region_ids))
+    return checked, unmatched
 
 
 def _diagnostic_text(value: object) -> str:
@@ -201,23 +240,29 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
             "few-reconstructed-regions": 0,
             "only-miscellaneous-articles": 0,
             "unknown-region-id": 0,
+            "title-not-in-fragments": 0,
         }
     )
     pages_with_findings = 0
     total_regions = 0
+    checked_titles = 0
+    title_findings = []
     results = []
     failures = []
     for path in paths:
         try:
             reconstruction = json.loads(path.read_text(encoding="utf-8"))
             reconstructed = _reconstructed_ids(reconstruction)
-            original = _input_ids(
+            original = _input_texts(
                 json.loads((input_dir / path.name).read_text(encoding="utf-8"))
+            )
+            page_title_count, unmatched_titles = _article_title_findings(
+                reconstruction, original
             )
         except (OSError, ValueError, KeyError, TypeError) as error:
             failures.append((path.stem, str(error)))
             continue
-        unknown = sorted(reconstructed - original)
+        unknown = sorted(reconstructed - original.keys())
         page_findings = {}
         if not reconstructed:
             page_findings["empty-reconstruction"] = 1
@@ -227,6 +272,10 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
             page_findings["only-miscellaneous-articles"] = 1
         if unknown:
             page_findings["unknown-region-id"] = len(unknown)
+        if unmatched_titles:
+            page_findings["title-not-in-fragments"] = len(unmatched_titles)
+        checked_titles += page_title_count
+        title_findings.extend((path.stem, *item) for item in unmatched_titles)
         findings_by_code.update(page_findings)
         pages_with_findings += bool(page_findings)
         total_regions += len(reconstructed)
@@ -282,6 +331,39 @@ def build_report(reconstructions_dir: Path, input_dir: Path) -> str:
     ):
         status = f"**{codes}**" if count else "OK"
         lines.append(f"| {page} | {regions} | {count} | {status} | {unknown_text} |")
+    lines.extend(
+        [
+            "",
+            "## Article title validation",
+            "",
+            f"Titles checked: {checked_titles:,}. Unmatched titles: {len(title_findings):,}.",
+            "",
+            (
+                "Nonempty `title` values on `article` items are matched as substrings "
+                "within individual assigned OCR fragments. Fragment order does not "
+                "matter, and text is never joined across fragments. Unicode (NFKC) "
+                "and whitespace are normalized; wording, punctuation, and case must "
+                "match. Missing, null, or blank titles, other item classes, and "
+                "translated titles are skipped."
+            ),
+            "",
+        ]
+    )
+    if title_findings:
+        lines.extend(
+            [
+                "| Page | Article | Title | Region IDs |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for page, article_id, title, region_ids in title_findings:
+            lines.append(
+                f"| {_diagnostic_text(page)} | {_diagnostic_text(article_id)} | "
+                f"{_diagnostic_text(title)} | "
+                f"{_diagnostic_text(', '.join(region_ids))} |"
+            )
+    else:
+        lines.append("No unmatched titles.")
     if failures:
         lines.extend(
             [
