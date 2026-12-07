@@ -90,7 +90,7 @@ def classify_fragments(
                 system_prompt, user_prompt, meta=meta, raw_response=response
             )
         except (APITimeoutError, APIError) as e:
-            if _handle_api_error(e, attempt, max_retries):
+            if _handle_llm_error(e, attempt, max_retries):
                 continue
             return None
 
@@ -127,12 +127,16 @@ def reconstruct_articles(
     max_retries: int = 3,
     prompt_out_path: str | None = None,
     raw_out_path: str | None = None,
-) -> list[dict] | None:
-    """Send fragments to LLM and return reconstructed items.
+    metadata: dict | None = None,
+) -> list[dict]:
+    """Reconstruct articles, preserving omitted fragments as miscellaneous.
 
-    Returns a list of {"fragment_ids": [...], "title": str, "class": str}.
-    Returns None if the LLM call fails.
+    Exhausted LLM failures preserve every input fragment as a singleton.
+    Metadata, when provided, receives the fallback reason, attempts, and IDs.
     """
+    if not fragments:
+        return []
+
     frag_text = json.dumps(fragments, ensure_ascii=False, indent=2)
     user_prompt = user_prompt_template.format(fragments=frag_text)
 
@@ -142,41 +146,63 @@ def reconstruct_articles(
             f.write(f"# System Prompt\n{system_prompt}\n\n# User Prompt\n{user_prompt}")
 
     truncated = False
+    failure_reason = "invalid_response"
+    attempts = 0
     for attempt in range(max_retries):
-        meta: dict = {}
+        attempts = attempt + 1
+        response_meta: dict = {}
         response: dict = {}
         try:
             raw = client.complete(
-                system_prompt, user_prompt, meta=meta, raw_response=response
+                system_prompt, user_prompt, meta=response_meta, raw_response=response
             )
-        except (APITimeoutError, APIError) as e:
-            if _handle_api_error(e, attempt, max_retries):
+        except (APIError, LLMError) as e:
+            if isinstance(e, APITimeoutError):
+                failure_reason = "timeout"
+            elif isinstance(e, LLMError):
+                failure_reason = "llm_error"
+            else:
+                failure_reason = "api_error"
+            if _handle_llm_error(e, attempt, max_retries):
                 continue
-            return None
+            break
 
         if raw_out_path:
             _save_raw_response(raw, raw_out_path, response or None)
 
         parsed = _parse_json_response(raw)
         if parsed is not None:
-            return _validate_items(parsed, fragments)
+            items = _validate_items(parsed, fragments)
+            if items:
+                return _complete_fragment_coverage(
+                    items,
+                    fragments,
+                    metadata=metadata,
+                    reason="unassigned_fragments",
+                    attempts=attempts,
+                )
 
-        truncated = truncated or meta.get("finish_reason") == "length"
-        _log_unparseable_response(raw, meta, attempt, max_retries)
+        failure_reason = "invalid_response"
+        truncated = truncated or response_meta.get("finish_reason") == "length"
+        _log_unparseable_response(raw, response_meta, attempt, max_retries)
 
-        if attempt < max_retries - 1:
-            continue
-
-    print(
-        f"  Failed to parse LLM response as JSON array after {max_retries} attempts",
-        file=sys.stderr,
-    )
-    if truncated:
+    if failure_reason == "invalid_response":
         print(
-            "  Response hit the token limit (finish_reason=length); raise --max-tokens",
+            f"  Failed to obtain usable LLM reconstruction after {attempts} attempts",
             file=sys.stderr,
         )
-    return None
+        if truncated:
+            print(
+                "  Response hit the token limit (finish_reason=length); raise --max-tokens",
+                file=sys.stderr,
+            )
+    return _complete_fragment_coverage(
+        [],
+        fragments,
+        metadata=metadata,
+        reason=failure_reason,
+        attempts=attempts,
+    )
 
 
 def _save_raw_response(
@@ -207,15 +233,16 @@ def _log_unparseable_response(
     )
 
 
-def _handle_api_error(e: Exception, attempt: int, max_retries: int) -> bool:
-    """Handle API exceptions and return True if should retry."""
+def _handle_llm_error(e: Exception, attempt: int, max_retries: int) -> bool:
+    """Handle upstream LLM exceptions and return True if should retry."""
+    source = "LLM" if isinstance(e, LLMError) else "API"
     if attempt < max_retries - 1:
         wait = 5 * (2**attempt)
-        print(f"  API error: {e}. Retrying in {wait}s...", file=sys.stderr)
+        print(f"  {source} error: {e}. Retrying in {wait}s...", file=sys.stderr)
         time.sleep(wait)
         return True
 
-    print(f"  API error after {max_retries} attempts: {e}", file=sys.stderr)
+    print(f"  {source} error after {max_retries} attempts: {e}", file=sys.stderr)
     return False
 
 
@@ -306,9 +333,33 @@ def _validate_items(items: list[dict], fragments: list[dict]) -> list[dict]:
         fids = item.get("fragment_ids")
         if not isinstance(fids, list) or not fids:
             continue
-        fids = [fid for fid in fids if fid in valid_ids]
+        fids = [fid for fid in fids if isinstance(fid, str) and fid in valid_ids]
         if not fids:
             continue
         item["fragment_ids"] = fids
         result.append(item)
     return result
+
+
+def _complete_fragment_coverage(
+    items: list[dict],
+    fragments: list[dict],
+    *,
+    metadata: dict | None,
+    reason: str,
+    attempts: int,
+) -> list[dict]:
+    assigned_ids = {fid for item in items for fid in item["fragment_ids"]}
+    missing_ids = [f["id"] for f in fragments if f["id"] not in assigned_ids]
+    items.extend(
+        {"fragment_ids": [fid], "title": None, "class": "miscellaneous"}
+        for fid in missing_ids
+    )
+    if missing_ids and metadata is not None:
+        metadata.update(
+            reason=reason,
+            attempts=attempts,
+            fragment_ids=missing_ids,
+            fragment_count=len(missing_ids),
+        )
+    return items

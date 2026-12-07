@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import typer
@@ -85,6 +85,7 @@ class StageContext:
     save_prompts: bool
     save_raw: bool = False
     module_format: bool = False
+    fallback_pages: dict[str, dict] = field(default_factory=dict)
 
 
 def _run_batch(
@@ -146,23 +147,23 @@ def _save_stage_metadata(
     tag: str | None,
     parsed_model_kwargs: dict,
     execution_time_seconds: float,
+    fallback_pages: dict[str, dict] | None = None,
 ) -> None:
     prompt_name = os.path.splitext(os.path.basename(prompt_file))[0]
+    metadata = {
+        "execution_time_seconds": execution_time_seconds,
+        "model": model,
+        "prompt_name": prompt_name,
+        "sample_size": sample_size,
+        "provider": provider,
+        "tag": tag,
+        "model_kwargs": parsed_model_kwargs,
+    }
+    if fallback_pages is not None:
+        metadata["fallback_pages"] = fallback_pages
     metadata_path = os.path.join(output_folder, "_metadata.json")
     with open(metadata_path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "execution_time_seconds": execution_time_seconds,
-                "model": model,
-                "prompt_name": prompt_name,
-                "sample_size": sample_size,
-                "provider": provider,
-                "tag": tag,
-                "model_kwargs": parsed_model_kwargs,
-            },
-            f,
-            indent=2,
-        )
+        json.dump(metadata, f, indent=2, ensure_ascii=False)
 
 
 def _prompt_out_path(output_folder: str, fname: str) -> str:
@@ -222,6 +223,16 @@ def _run_llm_stage(
 
     sys_prompt, user_prompt = load_prompt(prompt_file)
     files = _list_stage_files(input_folder, page_id, sample_size, seed)
+    fallback_pages = {}
+    metadata_path = os.path.join(output_folder, "_metadata.json")
+    if os.path.exists(metadata_path):
+        with open(metadata_path, encoding="utf-8") as f:
+            previous_metadata = json.load(f)
+        fallback_pages = {
+            fname: details
+            for fname, details in previous_metadata.get("fallback_pages", {}).items()
+            if os.path.exists(os.path.join(output_folder, fname))
+        }
 
     ctx = StageContext(
         client=client,
@@ -232,6 +243,7 @@ def _run_llm_stage(
         save_prompts=save_prompts,
         save_raw=save_raw,
         module_format=module_format,
+        fallback_pages=fallback_pages,
     )
 
     start_time = time.time()
@@ -247,11 +259,15 @@ def _run_llm_stage(
         tag,
         parsed_model_kwargs,
         execution_time_seconds,
+        fallback_pages=ctx.fallback_pages,
     )
 
+    fallback_count = sum(fname in ctx.fallback_pages for fname in files)
     typer.echo(
         f"{action_past} {success}/{len(files)} files to {output_folder} in {execution_time_seconds:.1f}s"
     )
+    if fallback_count:
+        typer.echo(f"  {fallback_count} pages with miscellaneous fallbacks.")
 
 
 def _classify_process(fname: str, lock: threading.Lock, ctx: StageContext) -> bool:
@@ -316,6 +332,7 @@ def _cluster_process(fname: str, lock: threading.Lock, ctx: StageContext) -> boo
     with lock:
         typer.echo(f"Clustering {fname}...")
 
+    metadata = {}
     articles = reconstruct_articles(
         fragments,
         ctx.client,
@@ -323,18 +340,26 @@ def _cluster_process(fname: str, lock: threading.Lock, ctx: StageContext) -> boo
         ctx.user_prompt,
         prompt_out_path=prompt_out_path,
         raw_out_path=raw_out_path,
+        metadata=metadata,
     )
 
-    if articles is not None:
-        if ctx.module_format:
-            articles = items_to_module_output(articles)
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(articles, f, indent=2, ensure_ascii=False)
-        return True
+    if ctx.module_format:
+        articles = items_to_module_output(articles)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(articles, f, indent=2, ensure_ascii=False)
 
     with lock:
-        typer.echo(f"Failed to cluster {fname}", err=True)
-    return False
+        if metadata:
+            ctx.fallback_pages[fname] = metadata
+            typer.echo(
+                f"Warning: {fname}: preserved {metadata['fragment_count']} fragments "
+                f"as miscellaneous ({metadata['reason']}, "
+                f"{metadata['attempts']} attempts).",
+                err=True,
+            )
+        else:
+            ctx.fallback_pages.pop(fname, None)
+    return True
 
 
 @app.command()

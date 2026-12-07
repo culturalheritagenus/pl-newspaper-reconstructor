@@ -295,12 +295,43 @@ class TestProcess:
         assert out.articles["article_1"].title_en is None
         assert out.articles["article_2"].region_ids == ["r_3"]
 
-    def test_empty_llm_items_yield_empty_articles(self, tmp_path):
+    def test_empty_llm_items_preserve_text_as_miscellaneous(self, tmp_path):
         client = MagicMock()
         client.complete.return_value = "[]"
         module = self.make_module(client, self.make_prompt_file(tmp_path))
         out = module.process(make_input([make_text_region("r_1", ["a"])]))
-        assert out.articles == {}
+        assert out.articles["article_1"].region_ids == ["r_1"]
+        assert out.articles["article_1"].item_class == "miscellaneous"
+        assert out.articles["article_1"].title is None
+        assert client.complete.call_count == 3
+
+    def test_unassigned_text_regions_become_miscellaneous(self, tmp_path):
+        client = MagicMock()
+        client.complete.return_value = (
+            '[{"fragment_ids": ["r_1", "r_2"], "title": "Kept", "class": "article"}]'
+        )
+        module = self.make_module(client, self.make_prompt_file(tmp_path))
+        out = module.process(
+            make_input(
+                [
+                    make_text_region("r_3", ["Unassigned"]),
+                    make_text_region("r_1", ["a"]),
+                    make_image_region("r_image"),
+                    make_text_region("r_empty", ["   "]),
+                    make_text_region("r_2", ["b"]),
+                    make_text_image_region("r_4", ["Caption"]),
+                ]
+            )
+        )
+        assert list(out.articles) == ["article_1", "article_2", "article_3"]
+        assert out.articles["article_1"].region_ids == ["r_1", "r_2"]
+        assert out.articles["article_1"].item_class == "article"
+        assert out.articles["article_1"].title == "Kept"
+        assert out.articles["article_2"].region_ids == ["r_3"]
+        assert out.articles["article_3"].region_ids == ["r_4"]
+        for aid in ("article_2", "article_3"):
+            assert out.articles[aid].item_class == "miscellaneous"
+            assert out.articles[aid].title is None
 
     def test_page_without_text_regions_skips_llm(self, tmp_path):
         client = MagicMock()
@@ -331,7 +362,7 @@ class TestProcess:
         assert out.articles["article_1"].title_ms == "Laporan"
         assert out.articles["article_1"].title_en == "Report"
 
-    def test_llm_failure_raises_with_page_id(self, tmp_path):
+    def test_llm_failure_preserves_text_and_logs_page_id(self, tmp_path, capsys):
         from openai import APIError
 
         client = MagicMock()
@@ -343,8 +374,11 @@ class TestProcess:
         )
         with patch("newspaper_reconstructor.module.make_client", return_value=client):
             module = ArticleReconstructionModule(config=config)
-        with pytest.raises(RuntimeError, match="p1"):
-            module.process(make_input([make_text_region("r_1", ["a"])]))
+        out = module.process(make_input([make_text_region("r_1", ["a"])]))
+        assert out.articles["article_1"].region_ids == ["r_1"]
+        assert out.articles["article_1"].item_class == "miscellaneous"
+        assert out.articles["article_1"].title is None
+        assert "p1" in capsys.readouterr().err
 
     def test_article_id_prefix_config(self, tmp_path):
         client = MagicMock()
@@ -439,14 +473,19 @@ class TestBulkProcess:
             ["r_p3"],
         ]
 
-    def test_failed_page_yields_none_others_succeed(self, tmp_path, capsys):
+    @pytest.mark.parametrize("failure", ["api", "internal"])
+    def test_only_llm_failures_get_miscellaneous_fallback(
+        self, tmp_path, capsys, failure
+    ):
         from openai import APIError
 
         client = MagicMock()
 
         def complete(system, user, meta=None, raw_response=None):
             if '"r_p2"' in user:
-                raise APIError("boom", request=None, body=None)
+                if failure == "api":
+                    raise APIError("boom", request=None, body=None)
+                raise RuntimeError("internal bug")
             return '[{"fragment_ids": ["r_ok"], "title": "t", "class": "article"}]'
 
         client.complete.side_effect = complete
@@ -463,7 +502,11 @@ class TestBulkProcess:
         results = list(module.bulk_process(pages))
         assert results[0] is not None
         assert results[0].articles["article_1"].region_ids == ["r_ok"]
-        assert results[1] is None
+        if failure == "api":
+            assert results[1].articles["article_1"].region_ids == ["r_p2"]
+            assert results[1].articles["article_1"].item_class == "miscellaneous"
+        else:
+            assert results[1] is None
         assert results[2] is not None
         assert "p2" in capsys.readouterr().err
 
@@ -478,7 +521,13 @@ class TestBulkProcess:
             make_input([make_text_region("r_2", ["b"])], pid="p2"),
         ]
         results = list(module.bulk_process(pages))
-        assert all(r is not None and r.articles == {} for r in results)
+        assert [r.articles["article_1"].region_ids for r in results] == [
+            ["r_1"],
+            ["r_2"],
+        ]
+        assert all(
+            r.articles["article_1"].item_class == "miscellaneous" for r in results
+        )
 
     def test_empty_input(self, tmp_path):
         client = MagicMock()
@@ -566,8 +615,12 @@ class TestCli:
                 ],
             )
         assert result.exit_code == 0, result.output
-        assert json.loads((output_dir / "page1.json").read_text())["articles"] == {}
-        assert json.loads((output_dir / "page2.json").read_text())["articles"] == {}
+        for page_num in (1, 2):
+            article = json.loads((output_dir / f"page{page_num}.json").read_text())[
+                "articles"
+            ]["article_1"]
+            assert article["region_ids"] == [f"r_{page_num}"]
+            assert article["item_class"] == "miscellaneous"
         checkpoint = json.loads((output_dir / ".checkpoint.json").read_text())
         assert checkpoint["completed_files"] == ["page1.json", "page2.json"]
 
