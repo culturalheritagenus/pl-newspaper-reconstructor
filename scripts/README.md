@@ -28,6 +28,18 @@ root). Scripts run with `uv run python scripts/<name>.py …`; shell scripts wit
   `newspaper_reconstructor.fragment_stats`: corpus stats and script mix for a
   fragments dir/file set (`--csv`, `--group`, `--ascii-threshold`).
   `uv run python scripts/fragment_stats_report.py data/1_interim/<ds>/fragments`
+- `validate_reconstruction.py` — Print a validator-style Markdown report with a
+  generation timestamp, script SHA-256, validated/failed page counts, reconstructed
+  region totals, and findings by code (count and mean per validated page).
+  `empty-reconstruction` flags pages with no regions; `few-reconstructed-regions`
+  flags pages with 1–4 unique IDs; `unknown-region-id` counts distinct IDs absent
+  from that page's input. Findings are warnings to review, not proof of errors.
+  Every validated page is listed, highest finding counts first; load/validation
+  failures are listed separately. Matches JSON files by filename and skips `_`
+  metadata. Inputs can be fragment lists, `{id: text}` mappings, or module OCR;
+  outputs can be cluster item lists or module reconstruction JSON. No ground
+  truth required.
+  `uv run python scripts/validate_reconstruction.py --reconstructions-dir <reconstructions> --input-dir <inputs> > report.md`
 - `build_continuation_dataset.py` — Build balanced, page-disjoint JSONL data for
   binary continuation classification.
   `uv run python scripts/build_continuation_dataset.py --articles-dir <dataset>/articles --regions-dir <dataset>/regions --output-dir <output>`
