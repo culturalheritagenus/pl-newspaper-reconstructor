@@ -30,6 +30,7 @@ data/3_networks/
 reports/evaluations/*
 !reports/evaluations/.gitkeep
 reports/baselines/
+reports/reconstruction_checks*.md
 
 # Git submodule content
 data/0_external/
