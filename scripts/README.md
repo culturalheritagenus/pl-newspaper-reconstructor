@@ -34,8 +34,17 @@ root). Scripts run with `uv run python scripts/<name>.py …`; shell scripts wit
   `empty-reconstruction` flags pages with no regions; `few-reconstructed-regions`
   flags pages with 1–4 unique IDs; `only-miscellaneous-articles` flags nonempty
   pages containing only `miscellaneous` articles; `unknown-region-id` counts
-  distinct IDs absent from that page's input. Findings are warnings to review,
-  not proof of errors.
+  distinct IDs absent from that page's input. `title-not-in-fragments` counts
+  `article` items whose nonempty original `title` is not found within any single
+  assigned OCR fragment. Fragment order does not matter, and text is never joined
+  across fragments. Unicode (NFKC) and whitespace are normalized, but wording,
+  punctuation, and case must match.
+  Missing, null, or blank titles, translated titles (`title_ms`, `title_en`), and
+  non-article classes are skipped. A title-validation section shows the number
+  checked and each unmatched title with its article and region IDs; legacy item
+  lists use 1-based article positions. Findings are warnings to review, not proof
+  of errors: older prompts allow generated topic descriptions rather than
+  extracted titles.
   Every validated page is listed, highest finding counts first; load/validation
   failures are listed separately. Matches page JSON files by filename; `_` files
   are not validated as pages. A separate informational processing section reads
