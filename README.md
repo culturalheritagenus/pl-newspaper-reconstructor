@@ -241,6 +241,28 @@ separately and write `validation-metrics.json` and
 `test-metrics.json`. Use `--dry-run` to inspect commands and artifact paths.
 Article reconstruction from classifier scores is a separate future step.
 
+### 3d. Validate Reconstruction
+
+Use [pl-validator-articles](https://github.com/culturalheritagenus/pl-validator-articles)
+to check reconstruction outputs against their OCR inputs without ground truth.
+Run it from any directory using uv and GitHub SSH access:
+
+```bash
+uvx --python 3.13 \
+  --from git+ssh://git@github.com/culturalheritagenus/pl-validator-articles \
+  pl-validator-articles \
+  --reconstructions-dir /absolute/path/to/reconstructions \
+  --input-dir /absolute/path/to/inputs > reconstruction-report.md
+```
+
+The Markdown report includes findings, the unmatched-title percentage, and
+fallback/ad-split diagnostics from `_metadata.json`. Inputs can be fragment
+lists, `{id: text}` mappings, or module OCR JSON.
+
+For pipeline runs, follow the validator's
+[pipeline integration instructions](https://github.com/culturalheritagenus/pl-validator-articles#pipeline-integration).
+Findings are report-only warnings and do not modify outputs.
+
 ### 4. Evaluate
 
 Evaluates predicted results against ground truth XML. `--task` is required.
