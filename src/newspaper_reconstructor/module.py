@@ -22,7 +22,11 @@ from jawi_pipeline.types import (
 
 from newspaper_reconstructor.llm import CompletionClient, make_client
 from newspaper_reconstructor.prompts import load_prompt
-from newspaper_reconstructor.reconstruct import reconstruct_articles
+from newspaper_reconstructor.reconstruct import (
+    ReconstructionResult,
+    postprocess_reconstruction,
+    reconstruct_articles,
+)
 
 
 def input_to_fragments(data: ArticleReconstructionInput) -> list[dict]:
@@ -136,19 +140,23 @@ class ArticleReconstructionModule(
         )
         self.system_prompt, self.user_prompt = load_prompt(self.config.prompt_file)
 
-    def process(self, data: ArticleReconstructionInput) -> ArticleReconstructionOutput:
+    def _request(self, data: ArticleReconstructionInput) -> ReconstructionResult:
         fragments = input_to_fragments(data)
         if not fragments:
-            return ArticleReconstructionOutput(articles={})
-        metadata = {}
-        items = reconstruct_articles(
+            return ReconstructionResult(items=[], fragment_ids=[], attempts=0)
+        return reconstruct_articles(
             fragments,
             self.client,
             self.system_prompt,
             self.user_prompt,
             max_retries=self.config.max_retries,
-            metadata=metadata,
         )
+
+    def _finalize(
+        self, data: ArticleReconstructionInput, result: ReconstructionResult
+    ) -> ArticleReconstructionOutput:
+        metadata = {}
+        items = postprocess_reconstruction(result, metadata=metadata)
         if "reason" in metadata:
             print(
                 f"Page {data.page.id}: preserved {metadata['fragment_count']} fragments "
@@ -158,29 +166,38 @@ class ArticleReconstructionModule(
             )
         return items_to_articles(items, self.config.article_id_prefix)
 
+    def process(self, data: ArticleReconstructionInput) -> ArticleReconstructionOutput:
+        return self._finalize(data, self._request(data))
+
     def _input_rows(self) -> Iterable[InputRow]:
         return []
 
     def bulk_process(
         self, data: list[ArticleReconstructionInput]
     ) -> Iterator[ArticleReconstructionOutput | None]:
-        """Process pages concurrently, in input order.
+        """Acquire all page reconstructions before finalizing results in input order."""
 
-        LLM failures preserve text fragments as miscellaneous singleton articles.
-        Other failed pages yield None so the framework can mark the file failed.
-        """
-
-        def _run(
+        def _request(
             page: ArticleReconstructionInput,
-        ) -> ArticleReconstructionOutput | None:
+        ) -> ReconstructionResult | None:
             try:
-                return self.process(page)
+                return self._request(page)
             except Exception as e:  # noqa: BLE001
                 print(f"Page {page.page.id} failed: {e}", file=sys.stderr)
                 return None
 
         with ThreadPoolExecutor(max_workers=self.config.max_workers) as executor:
-            yield from executor.map(_run, data)
+            results = list(executor.map(_request, data))
+
+        for page, result in zip(data, results):
+            if result is None:
+                yield None
+                continue
+            try:
+                yield self._finalize(page, result)
+            except Exception as e:  # noqa: BLE001
+                print(f"Page {page.page.id} failed: {e}", file=sys.stderr)
+                yield None
 
 
 def main():

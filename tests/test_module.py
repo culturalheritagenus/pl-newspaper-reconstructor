@@ -452,12 +452,16 @@ class TestBulkProcess:
     @staticmethod
     def page_complete(system, user, meta=None, raw_response=None):
         import re
-        import time
 
         match = re.search(r'"id": "(r_\w+)"', user)
         rid = match.group(1)
-        if rid == "r_p1":
-            time.sleep(0.15)
+        if rid == "r_ad_1":
+            return (
+                '[{"fragment_ids": ["r_ad_1", "r_ad_2"], "title": "Ad",'
+                ' "class": "advertisement"}]'
+            )
+        if rid == "r_misc":
+            return "[]"
         return f'[{{"fragment_ids": ["{rid}"], "title": "t", "class": "article"}}]'
 
     def test_preserves_input_order_with_concurrency(self, tmp_path):
@@ -479,6 +483,51 @@ class TestBulkProcess:
             ["r_p2"],
             ["r_p3"],
         ]
+
+    def test_waits_for_all_requests_before_finalizing_in_input_order(self, tmp_path):
+        yielded = []
+        observed_yields = []
+        client = MagicMock()
+
+        def complete(system, user, meta=None, raw_response=None):
+            observed_yields.append(tuple(yielded))
+            return self.page_complete(system, user, meta, raw_response)
+
+        client.complete.side_effect = complete
+        prompt = TestProcess.make_prompt_file(tmp_path)
+        with patch("newspaper_reconstructor.module.make_client", return_value=client):
+            module = ArticleReconstructionModule(
+                config=self.make_config(prompt, max_workers=1, max_retries=1)
+            )
+        pages = [
+            make_input(
+                [
+                    make_text_region("r_ad_1", ["ad one"]),
+                    make_text_region("r_ad_2", ["ad two"]),
+                ],
+                pid="p1",
+            ),
+            make_input([make_text_region("r_misc", ["misc"])], pid="p2"),
+        ]
+
+        results = module.bulk_process(pages)
+        first = next(results)
+        yielded.append(first)
+        second = next(results)
+        yielded.append(second)
+
+        assert observed_yields == [(), ()]
+        assert list(first.articles) == ["article_1", "article_2"]
+        assert [first.articles[key].region_ids for key in first.articles] == [
+            ["r_ad_1"],
+            ["r_ad_2"],
+        ]
+        assert all(
+            first.articles[key].item_class == "advertisement" for key in first.articles
+        )
+        assert list(second.articles) == ["article_1"]
+        assert second.articles["article_1"].region_ids == ["r_misc"]
+        assert second.articles["article_1"].item_class == "miscellaneous"
 
     @pytest.mark.parametrize("failure", ["api", "internal"])
     def test_only_llm_failures_get_miscellaneous_fallback(

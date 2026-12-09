@@ -193,7 +193,9 @@ uv run article-reconstruction cluster \
 
 Accepts the same options as `classify` (see table above).
 
-After the LLM response, multi-region `advertisement` groups are split into one
+Clustering runs in two phases: all selected pages finish their LLM calls and
+retries first, then a separate pass applies deterministic fixes and writes the
+final page outputs. During this pass, multi-region `advertisement` groups are split into one
 advertisement per region, preserving region order, titles, and other metadata.
 Single-region advertisements and groups with other classes are unchanged.
 `_metadata.json` records the original valid region-ID groups under
@@ -206,6 +208,12 @@ unchanged. `_metadata.json` records affected filenames under `fallback_pages`,
 including the reason, attempt count, and fallback fragment IDs/count; these
 records and advertisement splits are retained when existing outputs are skipped
 on a resumed run.
+
+The request phase checkpoints compact results under `<output>/_pending/`, without
+copying the input OCR text. Resuming reuses these results instead of repeating
+completed LLM calls. Post-processing reads one checkpoint at a time, and checkpoints
+are removed only after both the final page outputs and `_metadata.json` are saved.
+Writes are atomic, so interrupted writes are not mistaken for completed pages.
 
 ### 3b. Run a Deterministic Baseline
 
@@ -363,6 +371,12 @@ uv run pl-article-reconstruction bulk-process \
 | `article_id_prefix` | Prefix for generated `ArticleId`s | `article_` |
 
 Text regions are converted to fragments (joined line OCR text + bbox geometry); image and empty-text regions are skipped. Unassigned text regions become separate `miscellaneous` articles. If LLM retries are exhausted, all text fragments receive this fallback and a warning identifies the page; other processing failures still raise in `process` and yield `None` in `bulk-process`. Each article maps to an `Article` carrying its `region_ids` plus the LLM's `title` and `item_class` (and `title_en` when the prompt provides it); fallback titles are unset and article IDs are sequential per page (`article_1`, …).
+
+`bulk-process` waits for every LLM request in a framework chunk before applying
+deterministic fixes or yielding outputs. The framework controls chunk boundaries
+(`--chunk-size`, default 20 files); use `article-reconstruction cluster` for a
+single final pass over the entire selected directory run. Single-page `process`
+still returns a fully finalized page.
 
 ### 8. Fragment statistics and prompt debugging
 

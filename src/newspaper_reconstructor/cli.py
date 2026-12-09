@@ -42,8 +42,10 @@ from newspaper_reconstructor.module import items_to_module_output, output_to_ite
 from newspaper_reconstructor.prompts import load_prompt
 from newspaper_reconstructor.reconstruct import (
     LLM_AND_IO_ERRORS,
+    ReconstructionResult,
     alto_to_json,
     classify_fragments,
+    postprocess_reconstruction,
     reconstruct_articles,
 )
 from newspaper_reconstructor.suggest import generate_suggestions
@@ -165,9 +167,7 @@ def _save_stage_metadata(
         metadata["fallback_pages"] = fallback_pages
     if advertisement_splits is not None:
         metadata["advertisement_splits"] = advertisement_splits
-    metadata_path = os.path.join(output_folder, "_metadata.json")
-    with open(metadata_path, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2, ensure_ascii=False)
+    _write_json_atomic(Path(output_folder) / "_metadata.json", metadata)
 
 
 def _prompt_out_path(output_folder: str, fname: str) -> str:
@@ -178,6 +178,20 @@ def _prompt_out_path(output_folder: str, fname: str) -> str:
 
 def _raw_out_path(output_folder: str, fname: str) -> str:
     return os.path.join(output_folder, f"{os.path.splitext(fname)[0]}.raw.json")
+
+
+def _pending_result_path(output_folder: str, fname: str) -> Path:
+    return Path(output_folder) / "_pending" / fname
+
+
+def _write_json_atomic(path: Path, data: object, *, indent: int | None = 2) -> None:
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8") as output:
+            json.dump(data, output, indent=indent, ensure_ascii=False)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def _run_llm_stage(
@@ -204,6 +218,9 @@ def _run_llm_stage(
     process_fn: "Callable[[str, threading.Lock, StageContext], bool]",
     action_past: str,
     module_format: bool = False,
+    postprocess_fn: (
+        Callable[[list[str], StageContext], tuple[int, list[Path]]] | None
+    ) = None,
 ) -> None:
     """Shared runner for classify/cluster: client, batching, and metadata."""
     os.makedirs(output_folder, exist_ok=True)
@@ -261,6 +278,11 @@ def _run_llm_stage(
 
     start_time = time.time()
     success = _run_batch(files, process_fn, max_workers, ctx)
+    completed_checkpoints = []
+    if postprocess_fn is not None:
+        typer.echo("Applying deterministic reconstruction fixes...")
+        failed, completed_checkpoints = postprocess_fn(files, ctx)
+        success -= failed
     execution_time_seconds = time.time() - start_time
 
     _save_stage_metadata(
@@ -275,6 +297,8 @@ def _run_llm_stage(
         fallback_pages=ctx.fallback_pages,
         advertisement_splits=ctx.advertisement_splits,
     )
+    for checkpoint in completed_checkpoints:
+        checkpoint.unlink()
 
     fallback_count = sum(fname in ctx.fallback_pages for fname in files)
     typer.echo(
@@ -335,6 +359,12 @@ def _cluster_process(fname: str, lock: threading.Lock, ctx: StageContext) -> boo
             typer.echo(f"Skipping {fname}, already clustered.")
         return True
 
+    pending_path = _pending_result_path(ctx.output_folder, fname)
+    if pending_path.exists():
+        with lock:
+            typer.echo(f"Skipping LLM for {fname}, awaiting post-processing.")
+        return True
+
     with open(in_path, encoding="utf-8") as f:
         fragments = json.load(f)
 
@@ -346,23 +376,40 @@ def _cluster_process(fname: str, lock: threading.Lock, ctx: StageContext) -> boo
     with lock:
         typer.echo(f"Clustering {fname}...")
 
-    metadata = {}
-    articles = reconstruct_articles(
+    result = reconstruct_articles(
         fragments,
         ctx.client,
         ctx.sys_prompt,
         ctx.user_prompt,
         prompt_out_path=prompt_out_path,
         raw_out_path=raw_out_path,
-        metadata=metadata,
     )
+    _write_json_atomic(pending_path, vars(result), indent=None)
+    return True
 
-    if ctx.module_format:
-        articles = items_to_module_output(articles)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(articles, f, indent=2, ensure_ascii=False)
 
-    with lock:
+def _postprocess_cluster_batch(
+    files: list[str], ctx: StageContext
+) -> tuple[int, list[Path]]:
+    failed = 0
+    completed_checkpoints = []
+    for fname in files:
+        pending_path = _pending_result_path(ctx.output_folder, fname)
+        if not pending_path.exists():
+            continue
+        try:
+            with pending_path.open(encoding="utf-8") as source:
+                result = ReconstructionResult(**json.load(source))
+            metadata = {}
+            articles = postprocess_reconstruction(result, metadata=metadata)
+            if ctx.module_format:
+                articles = items_to_module_output(articles)
+            _write_json_atomic(Path(ctx.output_folder) / fname, articles)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            typer.echo(f"Error post-processing {fname}: {error}", err=True)
+            failed += 1
+            continue
+
         splits = metadata.pop("advertisement_splits", None)
         if splits:
             ctx.advertisement_splits[fname] = splits
@@ -378,7 +425,8 @@ def _cluster_process(fname: str, lock: threading.Lock, ctx: StageContext) -> boo
             )
         else:
             ctx.fallback_pages.pop(fname, None)
-    return True
+        completed_checkpoints.append(pending_path)
+    return failed, completed_checkpoints
 
 
 @app.command()
@@ -571,6 +619,7 @@ def cluster(
     ),
 ):
     """Cluster fragments into articles using an LLM."""
+    (Path(output_folder) / "_pending").mkdir(parents=True, exist_ok=True)
     _run_llm_stage(
         input_folder=input_folder,
         output_folder=output_folder,
@@ -594,6 +643,7 @@ def cluster(
         process_fn=_cluster_process,
         action_past="Clustered",
         module_format=module_format,
+        postprocess_fn=_postprocess_cluster_batch,
     )
 
 
