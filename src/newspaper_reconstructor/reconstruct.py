@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 
 from openai import APIError, APITimeoutError
 
@@ -119,6 +120,14 @@ def classify_fragments(
     return None
 
 
+@dataclass
+class ReconstructionResult:
+    items: list[dict]
+    fragment_ids: list[str]
+    attempts: int
+    failure_reason: str | None = None
+
+
 def reconstruct_articles(
     fragments: list[dict],
     client: CompletionClient,
@@ -127,15 +136,11 @@ def reconstruct_articles(
     max_retries: int = 3,
     prompt_out_path: str | None = None,
     raw_out_path: str | None = None,
-    metadata: dict | None = None,
-) -> list[dict]:
-    """Reconstruct articles, preserving omitted fragments as miscellaneous.
-
-    Exhausted LLM failures preserve every input fragment as a singleton.
-    Metadata receives fallback details and the original split advertisement groups.
-    """
+) -> ReconstructionResult:
+    """Acquire a usable reconstruction proposal from the LLM."""
+    fragment_ids = [fragment["id"] for fragment in fragments]
     if not fragments:
-        return []
+        return ReconstructionResult([], fragment_ids, 0)
 
     frag_text = json.dumps(fragments, ensure_ascii=False, indent=2)
     user_prompt = user_prompt_template.format(fragments=frag_text)
@@ -148,6 +153,7 @@ def reconstruct_articles(
     truncated = False
     failure_reason = "invalid_response"
     attempts = 0
+    valid_ids = set(fragment_ids)
     for attempt in range(max_retries):
         attempts = attempt + 1
         response_meta: dict = {}
@@ -171,16 +177,13 @@ def reconstruct_articles(
             _save_raw_response(raw, raw_out_path, response or None)
 
         parsed = _parse_json_response(raw)
-        if parsed is not None:
-            items = _validate_items(parsed, fragments, metadata=metadata)
-            if items:
-                return _complete_fragment_coverage(
-                    items,
-                    fragments,
-                    metadata=metadata,
-                    reason="unassigned_fragments",
-                    attempts=attempts,
-                )
+        if parsed is not None and any(
+            isinstance(fid, str) and fid in valid_ids
+            for item in parsed
+            if isinstance(item, dict) and isinstance(item.get("fragment_ids"), list)
+            for fid in item["fragment_ids"]
+        ):
+            return ReconstructionResult(parsed, fragment_ids, attempts)
 
         failure_reason = "invalid_response"
         truncated = truncated or response_meta.get("finish_reason") == "length"
@@ -196,12 +199,20 @@ def reconstruct_articles(
                 "  Response hit the token limit (finish_reason=length); raise --max-tokens",
                 file=sys.stderr,
             )
+    return ReconstructionResult([], fragment_ids, attempts, failure_reason)
+
+
+def postprocess_reconstruction(
+    result: ReconstructionResult, *, metadata: dict | None = None
+) -> list[dict]:
+    """Filter a proposal, split advertisements, and assign every input fragment."""
+    items = _validate_items(result.items, result.fragment_ids, metadata=metadata)
     return _complete_fragment_coverage(
-        [],
-        fragments,
+        items,
+        result.fragment_ids,
         metadata=metadata,
-        reason=failure_reason,
-        attempts=attempts,
+        reason=result.failure_reason or "unassigned_fragments",
+        attempts=result.attempts,
     )
 
 
@@ -318,46 +329,43 @@ def _parse_json_response(raw: str) -> list[dict] | None:
 
 
 def _validate_items(
-    items: list[dict], fragments: list[dict], *, metadata: dict | None = None
+    items: list[dict], fragment_ids: list[str], *, metadata: dict | None = None
 ) -> list[dict]:
-    """Filter LLM items and split multi-region advertisements.
-
-    Drops items that:
-    - Are not dicts or lack a 'fragment_ids' key
-    - Have empty or non-list fragment_ids
-    - Reference fragment IDs not present in the input
-    """
-    valid_ids = {f["id"] for f in fragments}
+    """Filter proposed items and split multi-region advertisements."""
+    valid_ids = set(fragment_ids)
     result = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        fids = item.get("fragment_ids")
-        if not isinstance(fids, list) or not fids:
+        original_fids = item.get("fragment_ids")
+        if not isinstance(original_fids, list) or not original_fids:
             continue
-        fids = [fid for fid in fids if isinstance(fid, str) and fid in valid_ids]
+        fids = [
+            fid for fid in original_fids if isinstance(fid, str) and fid in valid_ids
+        ]
         if not fids:
             continue
-        item["fragment_ids"] = fids
         if item.get("class") == "advertisement" and len(fids) > 1:
             result.extend({**item, "fragment_ids": [fid]} for fid in fids)
             if metadata is not None:
                 metadata.setdefault("advertisement_splits", []).append(fids)
         else:
-            result.append(item)
+            result.append(
+                item if fids == original_fids else {**item, "fragment_ids": fids}
+            )
     return result
 
 
 def _complete_fragment_coverage(
     items: list[dict],
-    fragments: list[dict],
+    fragment_ids: list[str],
     *,
     metadata: dict | None,
     reason: str,
     attempts: int,
 ) -> list[dict]:
     assigned_ids = {fid for item in items for fid in item["fragment_ids"]}
-    missing_ids = [f["id"] for f in fragments if f["id"] not in assigned_ids]
+    missing_ids = [fid for fid in fragment_ids if fid not in assigned_ids]
     items.extend(
         {"fragment_ids": [fid], "title": None, "class": "miscellaneous"}
         for fid in missing_ids
