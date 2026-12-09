@@ -28,35 +28,6 @@ root). Scripts run with `uv run python scripts/<name>.py …`; shell scripts wit
   `newspaper_reconstructor.fragment_stats`: corpus stats and script mix for a
   fragments dir/file set (`--csv`, `--group`, `--ascii-threshold`).
   `uv run python scripts/fragment_stats_report.py data/1_interim/<ds>/fragments`
-- `validate_reconstruction.py` — Print a validator-style Markdown report with a
-  generation timestamp, script SHA-256, validated/failed page counts, reconstructed
-  region totals, and findings by code (count and mean per validated page).
-  `empty-reconstruction` flags pages with no regions; `few-reconstructed-regions`
-  flags pages with 1–4 unique IDs; `only-miscellaneous-articles` flags nonempty
-  pages containing only `miscellaneous` articles; `unknown-region-id` counts
-  distinct IDs absent from that page's input. `title-not-in-fragments` counts
-  `article` items whose nonempty original `title` is not found within any single
-  assigned OCR fragment. Fragment order does not matter, and text is never joined
-  across fragments. Unicode (NFKC) and whitespace are normalized, but wording,
-  punctuation, and case must match.
-  Missing, null, or blank titles, translated titles (`title_ms`, `title_en`), and
-  non-article classes are skipped. A title-validation section shows the number
-  checked and each unmatched title with its article and region IDs; legacy item
-  lists use 1-based article positions. Findings are warnings to review, not proof
-  of errors: older prompts allow generated topic descriptions rather than
-  extracted titles.
-  Every validated page is listed, highest finding counts first; load/validation
-  failures are listed separately. Matches page JSON files by filename; `_` files
-  are not validated as pages. A separate informational processing section reads
-  `fallback_pages` and `advertisement_splits` from `_metadata.json`, showing
-  reasons, attempt counts, fragment IDs/counts, and original ad groups/resulting
-  ad counts. Only records matching reconstructed filenames are shown. Missing
-  metadata is marked unavailable; malformed metadata produces diagnostic
-  warnings without affecting page validation or finding totals.
-  Inputs can be fragment lists, `{id: text}` mappings, or module OCR;
-  outputs can be cluster item lists or module reconstruction JSON. No ground
-  truth required.
-  `uv run python scripts/validate_reconstruction.py --reconstructions-dir <reconstructions> --input-dir <inputs> > report.md`
 - `build_continuation_dataset.py` — Build balanced, page-disjoint JSONL data for
   binary continuation classification.
   `uv run python scripts/build_continuation_dataset.py --articles-dir <dataset>/articles --regions-dir <dataset>/regions --output-dir <output>`
@@ -68,3 +39,11 @@ root). Scripts run with `uv run python scripts/<name>.py …`; shell scripts wit
   local transformers dependency group: `uv run --group local python scripts/token_lookup.py <model> <token_id>`
 - `migrate_experiment_ids.py` — Backfill dataset name into `experiment_id` fields of
   existing evaluation logs.
+
+## Reconstruction validation
+
+Reconstruction output validation is maintained in
+[pl-validator-articles](https://github.com/culturalheritagenus/pl-validator-articles).
+Use the [`uvx` command](../README.md#3d-validate-reconstruction) to run it from any
+directory, or follow its
+[pipeline integration instructions](https://github.com/culturalheritagenus/pl-validator-articles#pipeline-integration).
